@@ -2,9 +2,10 @@ import type { AssetSheetDef } from './types';
 
 export type ChromaKeyMode = '#00FF00' | '#FF00FF' | 'alpha';
 export type AlignMode = 'none' | 'foot-bottom' | 'center';
-export type LoadGroup = 'boot' | 'world' | 'ui';
+export type LoadGroup = 'boot' | 'world' | 'ui' | 'core';
 
 export interface Phase1AssetSheetDef extends AssetSheetDef {
+  numericId?: number;
   key: string;
   cols: number;
   rows: number;
@@ -269,6 +270,48 @@ export const ASSET_MANIFEST: Phase1AssetSheetDef[] = [
     milestone: 'v1.0',
     fallbackColor: '#7eb7cf',
     tags: ['ui', 'touch'],
+  },
+  {
+    id: 'ocean_surface_anim',
+    numericId: 20,
+    key: 'ocean_surface_anim',
+    src: './assets/ocean/ocean_surface_anim.png',
+    cols: 4,
+    columns: 4,
+    rows: 4,
+    cellW: 128,
+    cellH: 128,
+    frameWidth: 128,
+    frameHeight: 128,
+    pivotX: 64,
+    pivotY: 64,
+    chromaKey: '#00FF00',
+    alignMode: 'center',
+    loadGroup: 'core',
+    milestone: 'v1.0',
+    fallbackColor: '#bdeeff',
+    tags: ['ocean', 'waves', 'caustics', 'sparkles', 'foam'],
+  },
+  {
+    id: 'ocean_water_vfx',
+    numericId: 21,
+    key: 'ocean_water_vfx',
+    src: './assets/ocean/ocean_water_vfx.png',
+    cols: 4,
+    columns: 4,
+    rows: 4,
+    cellW: 128,
+    cellH: 128,
+    frameWidth: 128,
+    frameHeight: 128,
+    pivotX: 64,
+    pivotY: 64,
+    chromaKey: '#00FF00',
+    alignMode: 'center',
+    loadGroup: 'core',
+    milestone: 'v1.0',
+    fallbackColor: '#dff8ff',
+    tags: ['ocean', 'vfx', 'ripples', 'splashes'],
   },
 ];
 

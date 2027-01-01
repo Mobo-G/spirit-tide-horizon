@@ -2,7 +2,6 @@ import { PAPER_DOLL_ANCHORS } from '../data/PaperDollAnchors';
 import type { Dir8 } from '../data/types';
 import {
   BOSS_CLEARING,
-  DOCK_RECT,
   HUB_CENTER,
   SdfWorld,
   Y_SCALE,
@@ -42,15 +41,14 @@ const HERO_SHADOW_W = 24;
 const HERO_SHADOW_H = 12;
 const HERO_SHADOW_ALPHA = 0.46;
 
-const TREE_SHADOW_W = 44;
-const TREE_SHADOW_H = 18;
-const TREE_SHADOW_ALPHA = 0.36;
+const LEAF_COLORS = ['#9ce35b', '#c9ec63', '#f5da6c', '#74c94c'] as const;
+const MAX_LEAVES = 16;
+const RUSTLE_DURATION = 0.4;
+const RUSTLE_AMP = 0.032;
+const RUSTLE_DIST = 22;
+const SPLASH_INTERVAL = 0.28;
+const SPLASH_LIFE = 0.56;
 
-/**
- * Verified 8-direction mapping:
- * East (+X) = 0, SE = 1, South (+Y) = 2, SW = 3,
- * West (-X) = 4, NW = 5, North (-Y) = 6, NE = 7.
- */
 export function vecToDir8(dx: number, dy: number, fallback: Dir8 = 2): Dir8 {
   if (dx === 0 && dy === 0) return fallback;
   const angle = Math.atan2(dy, dx);
@@ -70,6 +68,7 @@ interface TreeRustleState {
 }
 
 interface DriftingLeaf {
+  active: boolean;
   wx: number;
   py: number;
   vx: number;
@@ -80,24 +79,40 @@ interface DriftingLeaf {
   color: string;
 }
 
-const LEAF_COLORS = ['#9ce35b', '#c9ec63', '#f5da6c', '#74c94c'] as const;
-const MAX_LEAVES = 18;
-const RUSTLE_DURATION = 0.4;
-const RUSTLE_AMP = 0.035;
-const RUSTLE_DIST = 22;
+interface WadeSplash {
+  wx: number;
+  wy: number;
+  startTime: number;
+}
 
 export class Renderer {
   public camX: number;
   public camY: number;
   private treeAlphas = new Map<string, number>();
   private treeRustles = new Map<string, TreeRustleState>();
-  private leaves: DriftingLeaf[] = [];
+  private readonly leaves: DriftingLeaf[] = [];
+  private wadeSplashes: WadeSplash[] = [];
+  private lastSplashTime = -10;
   private lastLeafTimeSec: number | null = null;
   private leafRngState = 0x1eaf2027;
 
   constructor(initialX: number, initialY: number) {
     this.camX = initialX;
     this.camY = initialY;
+    // Pre-allocate fixed pool of 16 drifting ambient leaves
+    for (let i = 0; i < MAX_LEAVES; i++) {
+      this.leaves.push({
+        active: false,
+        wx: 0,
+        py: 0,
+        vx: 12,
+        vy: 12,
+        age: 0,
+        life: 3,
+        phase: 0,
+        color: LEAF_COLORS[i % LEAF_COLORS.length],
+      });
+    }
   }
 
   private nextLeafRand(): number {
@@ -112,9 +127,6 @@ export class Renderer {
     this.camY = y;
   }
 
-  /**
-   * Spring look-ahead camera (k = 8.5/s).
-   */
   public updateCamera(heroX: number, heroY: number, heroVx: number, heroVy: number, dtFixed: number): void {
     const lookAheadX = heroVx * 0.16;
     const lookAheadY = heroVy * 0.14;
@@ -136,24 +148,27 @@ export class Renderer {
     alpha: number,
     showHitboxes: boolean
   ): void {
-    // Enforce crisp nearest-neighbor scaling on EVERY render frame
     ctx.imageSmoothingEnabled = false;
 
     const camLeft = Math.floor(this.camX - viewW / 2);
     const camTop = Math.floor(this.camY * Y_SCALE - viewH / 2);
 
-    // 1. Infinite seamless deep ocean + 1:1 pre-baked continuous SDF island + glints/foam
+    // 1. Infinite drifting ocean + baked island + animated ocean sprite layers
     world.renderGroundAndOcean(ctx, this.camX, this.camY, viewW, viewH, timeSec);
-
-    // 2. Layer A — Ground Illumination Pools (drawn BEFORE actors & props over cobblestones)
-    this.drawGroundLightPools(ctx, world, camLeft, camTop, viewW, viewH, timeSec);
 
     const heroWorldX = hero.prevX + (hero.x - hero.prevX) * alpha;
     const heroWorldY = hero.prevY + (hero.y - hero.prevY) * alpha;
     const heroScreenX = Math.round(heroWorldX - camLeft);
     const heroScreenY = Math.round(heroWorldY * Y_SCALE - camTop);
 
-    // 3. Collect Y-sorted ground shadows, foliage, props, and hero
+    // 2. Ground Pass: oak canopy ground shade (radius 36 vpx, alpha 0.24) + Layer A daytime light pools
+    this.drawTreeCanopyGroundShades(ctx, world, camLeft, camTop, viewW, viewH);
+    this.drawGroundLightPools(ctx, world, camLeft, camTop, viewW, viewH, timeSec);
+
+    // 3. Hero shallow-water wading splashes (ocean_water_vfx) under feet
+    this.updateAndDrawWadingVfx(ctx, world, hero, heroWorldX, heroWorldY, camLeft, camTop, timeSec);
+
+    // 4. Collect Y-sorted ground shadows, foliage, props, and hero
     const drawList: DrawableItem[] = [];
     const visibleTrees: WorldProp[] = [];
 
@@ -162,7 +177,6 @@ export class Renderer {
       const sx = Math.round(prop.x - camLeft);
       const sy = Math.round(prop.y * Y_SCALE - camTop);
 
-      // Generous viewport cull margin for 84-94 vpx tall oak trees
       if (sx < -112 || sx > viewW + 112 || sy < -136 || sy > viewH + 136) {
         continue;
       }
@@ -182,7 +196,6 @@ export class Renderer {
         drawList.push({
           sortKey: prop.y,
           draw: () => {
-            this.drawPropShadow(ctx, prop, sx, sy);
             this.drawTreeSwaying(ctx, prop, sx, sy, timeSec, canopyAlpha, rustleWobble);
           },
         });
@@ -200,7 +213,6 @@ export class Renderer {
       });
     }
 
-    // Hero Y-sorted entry
     drawList.push({
       sortKey: heroWorldY + 0.01,
       draw: () => this.drawHeroPaperDoll(ctx, hero, heroScreenX, heroScreenY, offsets),
@@ -211,15 +223,90 @@ export class Renderer {
       drawList[i].draw();
     }
 
-    // 4. Ambient 2x2 sunlit green/gold pixel leaves gently drifting down-right from oak canopies
+    // 5. Ambient 2x2 sunlit green/gold pixel leaves drifting down-right from visible oaks
     this.updateAndDrawDriftingLeaves(ctx, visibleTrees, camLeft, camTop, viewW, viewH, timeSec);
 
-    // 5. Layer B — Crisp bulb halos, orbiting lantern fireflies & rising campfire embers
+    // 6. Layer B — Crisp tracking bulb halo, lantern fireflies & rising campfire embers
     this.drawPropLightingAndParticles(ctx, world, camLeft, camTop, viewW, viewH, timeSec);
 
-    // 6. Optional Geometry Hitbox Overlay
+    // 7. Optional Geometry Hitbox Overlay
     if (showHitboxes) {
       this.drawDebugOverlay(ctx, world, heroWorldX, heroWorldY, hero.radius, camLeft, camTop);
+    }
+  }
+
+  private drawTreeCanopyGroundShades(
+    ctx: CanvasRenderingContext2D,
+    world: SdfWorld,
+    camLeft: number,
+    camTop: number,
+    viewW: number,
+    viewH: number
+  ): void {
+    ctx.save();
+    ctx.globalAlpha = 0.24;
+    for (let i = 0; i < world.props.length; i++) {
+      const prop = world.props[i];
+      if (prop.kind !== 'tree') continue;
+      const sx = Math.round(prop.x - camLeft);
+      const sy = Math.round(prop.y * Y_SCALE - camTop) + 2;
+      if (sx < -64 || sx > viewW + 64 || sy < -48 || sy > viewH + 48) continue;
+      // Soft canopy ground shade (radius 36 vpx ellipse)
+      SpriteProcessor.drawCell(ctx, 'vfx_shadows_decals', 0, 0, sx - 36, sy - 16, 72, 32);
+    }
+    ctx.restore();
+  }
+
+  private updateAndDrawWadingVfx(
+    ctx: CanvasRenderingContext2D,
+    world: SdfWorld,
+    hero: HeroRenderState,
+    heroX: number,
+    heroY: number,
+    camLeft: number,
+    camTop: number,
+    timeSec: number
+  ): void {
+    const inShallows =
+      world.sampleSdf(heroX, heroY) > 0 && !world.isInsideDockRect(heroX, heroY);
+    const speed = Math.hypot(hero.vx, hero.vy);
+
+    if (inShallows && speed > 8 && timeSec - this.lastSplashTime >= SPLASH_INTERVAL) {
+      this.lastSplashTime = timeSec;
+      this.wadeSplashes.push({ wx: heroX, wy: heroY, startTime: timeSec });
+      if (this.wadeSplashes.length > 10) {
+        this.wadeSplashes.shift();
+      }
+    }
+
+    // Prune & draw trailing footstep splash crowns (ocean_water_vfx Row 3, Cols 0-2 forward-only)
+    for (let i = this.wadeSplashes.length - 1; i >= 0; i--) {
+      const sp = this.wadeSplashes[i];
+      const age = timeSec - sp.startTime;
+      if (age < 0 || age >= SPLASH_LIFE) {
+        this.wadeSplashes.splice(i, 1);
+        continue;
+      }
+      const u = age / SPLASH_LIFE;
+      const col = Math.min(2, Math.floor(u * 3));
+      const fade = u > 0.65 ? (1 - u) / 0.35 : 1;
+      const sx = Math.round(sp.wx - camLeft);
+      const sy = Math.round(sp.wy * Y_SCALE - camTop);
+      ctx.save();
+      ctx.globalAlpha = 0.8 * fade;
+      SpriteProcessor.drawCell(ctx, 'ocean_water_vfx', col, 3, sx - 10, sy - 11, 20, 20);
+      ctx.restore();
+    }
+
+    // Standing still in shallow water: slow subtle concentric ring (Row 0, Cols 1-3, 2.5 FPS, alpha 0.45)
+    if (inShallows && speed <= 8) {
+      const sx = Math.round(heroX - camLeft);
+      const sy = Math.round(heroY * Y_SCALE - camTop);
+      const col = 1 + (Math.floor(timeSec * 2.5) % 3);
+      ctx.save();
+      ctx.globalAlpha = 0.45;
+      SpriteProcessor.drawCell(ctx, 'ocean_water_vfx', col, 0, sx - 12, sy - 10, 24, 24);
+      ctx.restore();
     }
   }
 
@@ -229,23 +316,9 @@ export class Renderer {
     sx: number,
     sy: number
   ): void {
-    let sw: number;
-    let sh: number;
-    let alpha: number;
-
-    if (prop.kind === 'tree') {
-      sw = TREE_SHADOW_W;
-      sh = TREE_SHADOW_H;
-      alpha = TREE_SHADOW_ALPHA;
-    } else if (prop.kind === 'campfire') {
-      sw = 34;
-      sh = 14;
-      alpha = 0.34;
-    } else {
-      sw = Math.max(10, Math.round(prop.radius * 2.4));
-      sh = Math.max(5, Math.round(prop.radius * 1.2));
-      alpha = 0.38;
-    }
+    const sw = prop.kind === 'campfire' ? 32 : Math.max(10, Math.round(prop.radius * 2.4));
+    const sh = prop.kind === 'campfire' ? 14 : Math.max(5, Math.round(prop.radius * 1.2));
+    const alpha = prop.kind === 'campfire' ? 0.32 : 0.36;
 
     ctx.save();
     ctx.globalAlpha = alpha;
@@ -273,7 +346,8 @@ export class Renderer {
   ): number {
     if (prop.kind !== 'tree') return 1.0;
 
-    const bounds = SpriteProcessor.getBounds(prop.sheetKey, 0, prop.row);
+    // Match full 86-92 vpx canopy rect when hero.y <= tree.y
+    const bounds = SpriteProcessor.getBounds(prop.sheetKey, 0, 0);
     const scale = prop.drawHeight / Math.max(1, bounds.sh);
     const drawW = Math.round(bounds.sw * scale);
     const drawH = Math.round(bounds.sh * scale);
@@ -311,11 +385,7 @@ export class Renderer {
     if (isNear && hero.isMoving) {
       if (!state || !state.wasNear || timeSec - state.startTime > RUSTLE_DURATION * 0.65) {
         const pushDir = hero.vx !== 0 ? Math.sign(hero.vx) : heroWorldX < prop.x ? 1 : -1;
-        state = {
-          startTime: timeSec,
-          dir: pushDir || 1,
-          wasNear: true,
-        };
+        state = { startTime: timeSec, dir: pushDir || 1, wasNear: true };
         this.treeRustles.set(prop.id, state);
       }
     } else if (state && !isNear) {
@@ -326,7 +396,6 @@ export class Renderer {
     const elapsed = timeSec - state.startTime;
     if (elapsed < 0 || elapsed >= RUSTLE_DURATION) return 0;
 
-    // +0.035 amplitude damped smoothly over 0.4s
     const damp = 1 - elapsed / RUSTLE_DURATION;
     return state.dir * RUSTLE_AMP * damp * Math.cos(elapsed * 22);
   }
@@ -340,15 +409,13 @@ export class Renderer {
     alpha: number,
     rustleWobble: number
   ): void {
-    // Always use ONLY Col 0, Row 0 of props_trees_sway so the trunk never slides or pops
     const bounds = SpriteProcessor.getBounds(prop.sheetKey, 0, 0);
     const scale = prop.drawHeight / Math.max(1, bounds.sh);
 
-    const speedMult = prop.speedMult ?? 1.0;
-    const t = timeSec * speedMult;
+    const speed = prop.speedMult ?? 1.0;
     const sway =
-      Math.sin(t * 1.9 + prop.phase) * 0.042 +
-      Math.sin(t * 3.7 + prop.phase * 1.7) * 0.015 +
+      Math.sin(timeSec * 1.9 * speed + prop.phase) * 0.042 +
+      Math.sin(timeSec * 3.7 * speed + prop.phase * 1.7) * 0.015 +
       rustleWobble;
 
     ctx.save();
@@ -376,49 +443,51 @@ export class Renderer {
         : Math.min(0.05, Math.max(0, timeSec - this.lastLeafTimeSec));
     this.lastLeafTimeSec = timeSec;
 
-    // Advance & prune expired or far-offscreen leaves
-    for (let i = this.leaves.length - 1; i >= 0; i--) {
+    let activeCount = 0;
+    for (let i = 0; i < MAX_LEAVES; i++) {
       const leaf = this.leaves[i];
+      if (!leaf.active) continue;
       leaf.age += dt;
-      leaf.wx += (leaf.vx + Math.sin(timeSec * 2.6 + leaf.phase) * 8) * dt;
-      leaf.py += (leaf.vy + Math.cos(timeSec * 2.1 + leaf.phase) * 2.5) * dt;
+      leaf.wx += (leaf.vx + Math.sin(timeSec * 2.6 + leaf.phase) * 7) * dt;
+      leaf.py += (leaf.vy + Math.cos(timeSec * 2.1 + leaf.phase) * 2.2) * dt;
 
       const sx = leaf.wx - camLeft;
       const sy = leaf.py - camTop;
       if (
         leaf.age >= leaf.life ||
-        sx < -40 ||
-        sx > viewW + 40 ||
-        sy < -40 ||
-        sy > viewH + 40
+        sx < -36 ||
+        sx > viewW + 36 ||
+        sy < -36 ||
+        sy > viewH + 36
       ) {
-        this.leaves.splice(i, 1);
+        leaf.active = false;
+      } else {
+        activeCount++;
       }
     }
 
-    // Spawn new ambient leaves from visible oak canopies up to pool size ~18
-    if (visibleTrees.length > 0) {
-      const targetCount = Math.min(MAX_LEAVES, Math.max(6, visibleTrees.length * 4));
-      while (this.leaves.length < targetCount) {
+    if (visibleTrees.length > 0 && activeCount < MAX_LEAVES) {
+      const target = Math.min(MAX_LEAVES, Math.max(6, visibleTrees.length * 4));
+      for (let i = 0; i < MAX_LEAVES && activeCount < target; i++) {
+        const leaf = this.leaves[i];
+        if (leaf.active) continue;
         const tree = visibleTrees[Math.floor(this.nextLeafRand() * visibleTrees.length)];
-        const preAge = this.leaves.length < 8 ? this.nextLeafRand() * 1.8 : 0;
-        const life = 2.8 + this.nextLeafRand() * 1.9;
-        this.leaves.push({
-          wx: tree.x + (this.nextLeafRand() * 2 - 1) * 28,
-          py: tree.y * Y_SCALE - (42 + this.nextLeafRand() * 34),
-          vx: 10 + this.nextLeafRand() * 11,
-          vy: 10 + this.nextLeafRand() * 9,
-          age: preAge,
-          life,
-          phase: this.nextLeafRand() * Math.PI * 2,
-          color: LEAF_COLORS[Math.floor(this.nextLeafRand() * LEAF_COLORS.length)],
-        });
+        leaf.active = true;
+        leaf.wx = tree.x + (this.nextLeafRand() * 2 - 1) * 26;
+        leaf.py = tree.y * Y_SCALE - (40 + this.nextLeafRand() * 34);
+        leaf.vx = 10 + this.nextLeafRand() * 11;
+        leaf.vy = 10 + this.nextLeafRand() * 9;
+        leaf.age = activeCount < 6 ? this.nextLeafRand() * 1.6 : 0;
+        leaf.life = 2.8 + this.nextLeafRand() * 1.8;
+        leaf.phase = this.nextLeafRand() * Math.PI * 2;
+        leaf.color = LEAF_COLORS[Math.floor(this.nextLeafRand() * LEAF_COLORS.length)];
+        activeCount++;
       }
     }
 
-    // Draw crisp 2x2 pixel leaves with smooth fade-in / fade-out
-    for (let i = 0; i < this.leaves.length; i++) {
+    for (let i = 0; i < MAX_LEAVES; i++) {
       const leaf = this.leaves[i];
+      if (!leaf.active) continue;
       const u = leaf.age / leaf.life;
       const alpha = u < 0.15 ? u / 0.15 : u > 0.78 ? (1 - u) / 0.22 : 1.0;
       if (alpha <= 0.05) continue;
@@ -460,32 +529,10 @@ export class Renderer {
     if (alpha < 0.999) {
       ctx.save();
       ctx.globalAlpha = alpha;
-      SpriteProcessor.drawTrimmedUniform(
-        ctx,
-        prop.sheetKey,
-        col,
-        prop.row,
-        sx,
-        sy,
-        scale,
-        0.5,
-        1,
-        flipX
-      );
+      SpriteProcessor.drawTrimmedUniform(ctx, prop.sheetKey, col, prop.row, sx, sy, scale, 0.5, 1, flipX);
       ctx.restore();
     } else {
-      SpriteProcessor.drawTrimmedUniform(
-        ctx,
-        prop.sheetKey,
-        col,
-        prop.row,
-        sx,
-        sy,
-        scale,
-        0.5,
-        1,
-        flipX
-      );
+      SpriteProcessor.drawTrimmedUniform(ctx, prop.sheetKey, col, prop.row, sx, sy, scale, 0.5, 1, flipX);
     }
   }
 
@@ -499,12 +546,10 @@ export class Renderer {
     const dir = hero.facing;
     const anchor = PAPER_DOLL_ANCHORS[dir];
 
-    // Col 0 idle; 9 FPS Col 1->2->3->2 walk cycle
     const frameCol = hero.isMoving
       ? WALK_SEQUENCE[Math.floor(hero.walkTime * WALK_FPS) % WALK_SEQUENCE.length]
       : 0;
 
-    // ONE uniform heroScale derived from South Idle body bounds (row=2, col=0)
     const southIdleBounds = SpriteProcessor.getBounds('hero_body_idle_walk', 0, 2);
     const heroScale = HERO_TARGET_HEIGHT_VPX / Math.max(1, southIdleBounds.sh);
     const swordScale = heroScale * SWORD_SCALE_RATIO;
@@ -513,7 +558,7 @@ export class Renderer {
     const bodyH = bodyBounds.sh * heroScale;
     const bodyTopY = ry - bodyH;
 
-    // 1. Ground shadow (24 x 12 vpx centered at (rx, ry), globalAlpha = 0.46)
+    // Ground shadow (24 x 12 vpx, alpha 0.46)
     ctx.save();
     ctx.globalAlpha = HERO_SHADOW_ALPHA;
     SpriteProcessor.drawCell(
@@ -543,17 +588,7 @@ export class Renderer {
     };
 
     const drawBody = () => {
-      SpriteProcessor.drawTrimmedUniform(
-        ctx,
-        'hero_body_idle_walk',
-        frameCol,
-        dir,
-        rx,
-        ry,
-        heroScale,
-        0.5,
-        1
-      );
+      SpriteProcessor.drawTrimmedUniform(ctx, 'hero_body_idle_walk', frameCol, dir, rx, ry, heroScale, 0.5, 1);
     };
 
     const drawArmor = () => {
@@ -598,7 +633,6 @@ export class Renderer {
       );
     };
 
-    // Directional Z-Order Flip
     if (anchor.behindBody) {
       drawSword();
       drawBody();
@@ -623,7 +657,8 @@ export class Renderer {
   }
 
   /**
-   * Layer A — Ground Illumination Pool (drawn BEFORE actors & props, right over cobblestones).
+   * Layer A — Warm Daytime Ground Pools (drawn BEFORE actors/props with 'lighter'
+   * using deep orange-amber #ff9123 -> #ff5a14 -> transparent so cobbles never clip to white).
    */
   private drawGroundLightPools(
     ctx: CanvasRenderingContext2D,
@@ -649,32 +684,32 @@ export class Renderer {
 
       if (prop.kind === 'campfire') {
         const flicker = this.computeCandleFlicker(timeSec, prop.phase);
-        const r = 62 + flicker * 8;
-        const alpha = 0.24 + flicker * 0.1;
+        const r = 60 + flicker * 7;
+        const alpha = 0.15 + flicker * 0.07;
         const grad = ctx.createRadialGradient(sx, sy, 4, sx, sy, r);
-        grad.addColorStop(0, `rgba(255, 190, 85, ${alpha.toFixed(3)})`);
-        grad.addColorStop(0.52, `rgba(255, 123, 41, ${(alpha * 0.5).toFixed(3)})`);
-        grad.addColorStop(1, 'rgba(255, 123, 41, 0)');
+        grad.addColorStop(0, `rgba(255, 145, 35, ${alpha.toFixed(3)})`);
+        grad.addColorStop(0.55, `rgba(255, 90, 20, ${(alpha * 0.5).toFixed(3)})`);
+        grad.addColorStop(1, 'rgba(255, 90, 20, 0)');
         ctx.fillStyle = grad;
         ctx.fillRect(Math.round(sx - r), Math.round(sy - r), Math.round(r * 2), Math.round(r * 2));
       } else if (prop.kind === 'lantern') {
         const flicker = this.computeCandleFlicker(timeSec, prop.phase);
         const lx = Math.round(sx + (prop.flipX ? -1 : 1) * 10);
         const ly = Math.round(sy + 2);
-        const r = 28 + flicker * 4;
-        const alpha = 0.15 + flicker * 0.07;
+        const r = 26 + flicker * 4;
+        const alpha = 0.10 + flicker * 0.05;
         const grad = ctx.createRadialGradient(lx, ly, 2, lx, ly, r);
-        grad.addColorStop(0, `rgba(255, 190, 85, ${alpha.toFixed(3)})`);
-        grad.addColorStop(0.55, `rgba(255, 123, 41, ${(alpha * 0.45).toFixed(3)})`);
-        grad.addColorStop(1, 'rgba(255, 123, 41, 0)');
+        grad.addColorStop(0, `rgba(255, 145, 35, ${alpha.toFixed(3)})`);
+        grad.addColorStop(0.55, `rgba(255, 90, 20, ${(alpha * 0.45).toFixed(3)})`);
+        grad.addColorStop(1, 'rgba(255, 90, 20, 0)');
         ctx.fillStyle = grad;
         ctx.fillRect(Math.round(lx - r), Math.round(ly - r), Math.round(r * 2), Math.round(r * 2));
       } else if (prop.kind === 'obelisk') {
-        const r = 44 + Math.sin(timeSec * 2.4) * 5;
+        const r = 42 + Math.sin(timeSec * 2.4) * 5;
         const grad = ctx.createRadialGradient(sx, sy, 4, sx, sy, r);
-        grad.addColorStop(0, 'rgba(78, 232, 255, 0.18)');
-        grad.addColorStop(0.6, 'rgba(78, 232, 255, 0.08)');
-        grad.addColorStop(1, 'rgba(78, 232, 255, 0)');
+        grad.addColorStop(0, 'rgba(56, 217, 255, 0.16)');
+        grad.addColorStop(0.6, 'rgba(56, 217, 255, 0.07)');
+        grad.addColorStop(1, 'rgba(56, 217, 255, 0)');
         ctx.fillStyle = grad;
         ctx.fillRect(Math.round(sx - r), Math.round(sy - r), Math.round(r * 2), Math.round(r * 2));
       }
@@ -684,7 +719,7 @@ export class Renderer {
   }
 
   /**
-   * Layer B — Crisp Bulb Halo & Ambient Sparks (drawn AFTER props & actors).
+   * Layer B — Crisp Tracking Bulb Halo & Embers (drawn AFTER the prop).
    */
   private drawPropLightingAndParticles(
     ctx: CanvasRenderingContext2D,
@@ -699,23 +734,20 @@ export class Renderer {
 
     for (let i = 0; i < world.props.length; i++) {
       const prop = world.props[i];
-      if (prop.kind !== 'campfire' && prop.kind !== 'lantern') {
-        continue;
-      }
+      if (prop.kind !== 'campfire' && prop.kind !== 'lantern') continue;
 
       const sx = Math.round(prop.x - camLeft);
       const baseSy = Math.round(prop.y * Y_SCALE - camTop);
       if (sx < -80 || sx > viewW + 80 || baseSy < -96 || baseSy > viewH + 80) continue;
 
       if (prop.kind === 'campfire') {
-        // 8 rising 1x1 / 2x2 orange-gold embers drifting up from the campfire flames
         const flameY = baseSy - 10;
         for (let e = 0; e < 8; e++) {
           const cycle = (timeSec * (0.62 + (e % 3) * 0.19) + e * 0.137) % 1;
           const ex = Math.round(
             sx + Math.sin(timeSec * 3.1 + e * 2.1) * (4 + cycle * 6) + (e - 3.5) * 1.4
           );
-          const ey = Math.round(flameY - 4 - cycle * 34);
+          const ey = Math.round(flameY - 4 - cycle * 32);
           const alpha = (1 - cycle) * 0.95;
           const size = e % 3 === 0 ? 1 : 2;
           ctx.fillStyle =
@@ -727,36 +759,29 @@ export class Renderer {
       } else if (prop.kind === 'lantern') {
         const col = this.getPropFrameCol(prop, timeSec);
         const dir = prop.flipX ? -1 : 1;
-        const swingOffset = bulbSwingDx[col] ?? 0;
-        const bulbX = sx + dir * (10 + swingOffset);
-        const bulbY = baseSy - 26;
+        const bulbX = sx + dir * (10 + (bulbSwingDx[col] ?? 0));
+        const bulbY = baseSy - 25;
         const flicker = this.computeCandleFlicker(timeSec, prop.phase);
-        const r = 11;
-        const alpha = 0.14 + flicker * 0.08;
+        const r = 10;
+        const alpha = 0.12 + flicker * 0.06;
 
         ctx.save();
         ctx.globalCompositeOperation = 'lighter';
         const grad = ctx.createRadialGradient(bulbX, bulbY, 1, bulbX, bulbY, r);
-        grad.addColorStop(0, `rgba(255, 224, 128, ${alpha.toFixed(3)})`);
-        grad.addColorStop(0.55, `rgba(255, 152, 56, ${(alpha * 0.45).toFixed(3)})`);
-        grad.addColorStop(1, 'rgba(255, 123, 41, 0)');
+        grad.addColorStop(0, `rgba(255, 165, 62, ${alpha.toFixed(3)})`);
+        grad.addColorStop(0.55, `rgba(255, 102, 28, ${(alpha * 0.45).toFixed(3)})`);
+        grad.addColorStop(1, 'rgba(255, 90, 20, 0)');
         ctx.fillStyle = grad;
-        ctx.fillRect(
-          Math.round(bulbX - r),
-          Math.round(bulbY - r),
-          Math.round(r * 2),
-          Math.round(r * 2)
-        );
+        ctx.fillRect(Math.round(bulbX - r), Math.round(bulbY - r), Math.round(r * 2), Math.round(r * 2));
         ctx.restore();
 
-        // 2 tiny 1x1 warm golden firefly specks gently orbiting each lantern bulb
         for (let f = 0; f < 2; f++) {
           const orbitAngle = timeSec * (1.8 + f * 0.7) + prop.phase + f * Math.PI;
-          const orbitR = 7 + f * 2.5;
+          const orbitR = 6.5 + f * 2.5;
           const fx = Math.round(bulbX + Math.cos(orbitAngle) * orbitR);
           const fy = Math.round(bulbY + Math.sin(orbitAngle * 1.3) * (orbitR * 0.65));
           const fAlpha = 0.45 + 0.45 * Math.sin(timeSec * 5.2 + prop.phase + f * 2.4);
-          ctx.fillStyle = `rgba(255, 228, 122, ${fAlpha.toFixed(2)})`;
+          ctx.fillStyle = `rgba(255, 224, 118, ${fAlpha.toFixed(2)})`;
           ctx.fillRect(fx, fy, 1, 1);
         }
       }
@@ -774,7 +799,6 @@ export class Renderer {
   ): void {
     ctx.save();
 
-    // Hub 160px safe-zone ellipse
     ctx.strokeStyle = 'rgba(110, 242, 165, 0.55)';
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -789,7 +813,6 @@ export class Renderer {
     );
     ctx.stroke();
 
-    // Boss 260px clearing ellipse
     ctx.strokeStyle = 'rgba(255, 107, 138, 0.6)';
     ctx.beginPath();
     ctx.ellipse(
@@ -803,16 +826,14 @@ export class Renderer {
     );
     ctx.stroke();
 
-    // Walkable dockRect
     ctx.strokeStyle = 'rgba(126, 227, 255, 0.85)';
     ctx.strokeRect(
-      Math.round(DOCK_RECT.minX - camLeft) + 0.5,
-      Math.round(DOCK_RECT.minY * Y_SCALE - camTop) + 0.5,
-      Math.round(DOCK_RECT.maxX - DOCK_RECT.minX),
-      Math.round((DOCK_RECT.maxY - DOCK_RECT.minY) * Y_SCALE)
+      Math.round(world.dockRect.minX - camLeft) + 0.5,
+      Math.round(world.dockRect.minY * Y_SCALE - camTop) + 0.5,
+      Math.round(world.dockRect.maxX - world.dockRect.minX),
+      Math.round((world.dockRect.maxY - world.dockRect.minY) * Y_SCALE)
     );
 
-    // Solid prop circles
     ctx.strokeStyle = 'rgba(255, 179, 71, 0.85)';
     for (let i = 0; i < world.solidProps.length; i++) {
       const p = world.solidProps[i];
@@ -829,7 +850,6 @@ export class Renderer {
       ctx.stroke();
     }
 
-    // Hero green hurtbox
     const hx = Math.round(heroX - camLeft);
     const hy = Math.round(heroY * Y_SCALE - camTop);
     ctx.strokeStyle = '#6ef2a5';
@@ -837,7 +857,6 @@ export class Renderer {
     ctx.ellipse(hx, hy, heroRadius, Math.max(2, Math.round(heroRadius * Y_SCALE)), 0, 0, Math.PI * 2);
     ctx.stroke();
 
-    // Yellow SDF normal arrow at hero position
     const n = world.sampleNormal(heroX, heroY);
     ctx.strokeStyle = '#ffe066';
     ctx.beginPath();

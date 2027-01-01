@@ -48,6 +48,8 @@ function applyChromaKey(
   if (mode === 'alpha') return;
 
   if (mode === '#00FF00') {
+    const isWaterVfx =
+      sheetKey === 'ocean_surface_anim' || sheetKey === 'ocean_water_vfx';
     const tightDespill = sheetKey === 'props_campfire_lights';
     const hardG = tightDespill ? 130 : 135;
     const hardDom = tightDespill ? 40 : 52;
@@ -66,7 +68,15 @@ function applyChromaKey(
       } else if (g > softG && dom > softDom) {
         const alpha = Math.round(255 * (1 - (dom - softDom) / softRange));
         data[i + 3] = alpha < 0 ? 0 : alpha > 255 ? 255 : alpha;
-        data[i + 1] = maxRB;
+        if (isWaterVfx) {
+          // Shift green spill cleanly into ice-blue so cyan webs & white sparkles stay crisp
+          const nextB = b > g ? b : g;
+          const nextG = g < (r > nextB ? r : nextB) ? g : (r > nextB ? r : nextB);
+          data[i + 1] = nextG;
+          data[i + 2] = nextB;
+        } else {
+          data[i + 1] = maxRB;
+        }
       }
     }
     return;
@@ -366,7 +376,10 @@ function processLoadedImage(def: Phase1AssetSheetDef, img: HTMLImageElement): Pr
   }
 
   const bounds: SpriteBounds[] = [];
-  const skipClusterFilter = def.chromaKey === 'alpha';
+  const skipClusterFilter =
+    def.chromaKey === 'alpha' ||
+    def.key === 'ocean_surface_anim' ||
+    def.key === 'ocean_water_vfx';
   for (let r = 0; r < def.rows; r++) {
     for (let c = 0; c < def.cols; c++) {
       bounds.push(
@@ -556,23 +569,26 @@ class SpriteProcessorImpl {
     dx: number,
     dy: number,
     dw: number,
-    dh: number
+    dh: number,
+    flipX = false
   ): void {
     const sheet = this.sheets.get(key);
     if (!sheet) return;
     const c = Math.max(0, Math.min(sheet.def.cols - 1, Math.floor(col)));
     const r = Math.max(0, Math.min(sheet.def.rows - 1, Math.floor(row)));
-    ctx.drawImage(
-      sheet.canvas,
-      c * sheet.cellW,
-      r * sheet.cellH,
-      sheet.cellW,
-      sheet.cellH,
-      Math.round(dx),
-      Math.round(dy),
-      Math.round(dw),
-      Math.round(dh)
-    );
+    const rx = Math.round(dx);
+    const ry = Math.round(dy);
+    const rw = Math.round(dw);
+    const rh = Math.round(dh);
+    if (flipX) {
+      ctx.save();
+      ctx.translate(rx + rw, ry);
+      ctx.scale(-1, 1);
+      ctx.drawImage(sheet.canvas, c * sheet.cellW, r * sheet.cellH, sheet.cellW, sheet.cellH, 0, 0, rw, rh);
+      ctx.restore();
+    } else {
+      ctx.drawImage(sheet.canvas, c * sheet.cellW, r * sheet.cellH, sheet.cellW, sheet.cellH, rx, ry, rw, rh);
+    }
   }
 
   /**

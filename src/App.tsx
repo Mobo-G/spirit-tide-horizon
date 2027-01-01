@@ -14,7 +14,7 @@ import { PlatformBridge, type PlatformName } from './platform/PlatformBridge';
 import { MobileDebugHud, type WarpTarget } from './ui/MobileDebugHud';
 import { TouchControlsOverlay } from './ui/TouchControlsOverlay';
 
-const VIRTUAL_H = 288;
+const VIRTUAL_H = 232;
 const HERO_SPEED = 135;
 const HERO_RADIUS = 8;
 
@@ -43,7 +43,7 @@ const INITIAL_TOUCH_VISUAL: TouchVisualState = {
 
 function computeVirtualWidth(width: number, height: number): number {
   const safeH = Math.max(1, height);
-  return Math.max(480, Math.min(640, Math.round(VIRTUAL_H * (width / safeH))));
+  return Math.max(384, Math.min(520, Math.round(VIRTUAL_H * (width / safeH))));
 }
 
 export const App: React.FC = () => {
@@ -53,7 +53,7 @@ export const App: React.FC = () => {
   const worldRef = useRef<SdfWorld | null>(null);
   const inputRef = useRef<InputManager | null>(null);
   const rendererRef = useRef<Renderer | null>(null);
-  const virtualWRef = useRef<number>(512);
+  const virtualWRef = useRef<number>(412);
   const showHitboxesRef = useRef<boolean>(false);
   const offsetsRef = useRef<PaperDollOffsets>({ ...DEFAULT_OFFSETS });
   const timeRef = useRef<number>(0);
@@ -90,7 +90,7 @@ export const App: React.FC = () => {
   const [paperDollOffsets, setPaperDollOffsets] = useState<PaperDollOffsets>({
     ...DEFAULT_OFFSETS,
   });
-  const [virtualSizeText, setVirtualSizeText] = useState('512x288');
+  const [virtualSizeText, setVirtualSizeText] = useState('412x232');
   const [heroPosText, setHeroPosText] = useState(`${HERO_SPAWN.x}, ${HERO_SPAWN.y} (S)`);
   const [lastTouchText, setLastTouchText] = useState<string>('');
   const [touchVisual, setTouchVisual] = useState<TouchVisualState>(INITIAL_TOUCH_VISUAL);
@@ -125,11 +125,12 @@ export const App: React.FC = () => {
   const handleWarp = useCallback((target: WarpTarget) => {
     const hero = heroRef.current;
     const renderer = rendererRef.current;
+    const world = worldRef.current;
     let tx: number = HERO_SPAWN.x;
     let ty: number = HERO_SPAWN.y;
     if (target === 'WARP_DOCK') {
-      tx = -140;
-      ty = 660;
+      tx = -120;
+      ty = world ? Math.round(world.shoreYAtDock + 48) : 660;
     } else if (target === 'WARP_BOSS') {
       tx = BOSS_CLEARING.x;
       ty = BOSS_CLEARING.y;
@@ -357,7 +358,7 @@ export const App: React.FC = () => {
       <canvas
         ref={canvasRef}
         className="pixel-canvas"
-        width={512}
+        width={412}
         height={VIRTUAL_H}
         aria-label="Spirit-Tide Horizon game viewport"
       />

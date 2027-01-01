@@ -201,7 +201,7 @@ export const TouchControlsOverlay: React.FC<TouchControlsOverlayProps> = ({
               width: `${btn.size}px`,
               height: `${btn.size}px`,
               opacity: pressed ? 1 : 0.88,
-              transform: pressed ? 'scale(0.90)' : 'scale(1)',
+              transform: pressed ? 'scale(0.92)' : 'scale(1)',
               transition: 'transform 65ms ease-out, opacity 65ms ease-out',
               filter: pressed
                 ? 'brightness(1.22) drop-shadow(0 0 8px rgba(255, 224, 130, 0.72))'
