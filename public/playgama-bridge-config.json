@@ -1,0 +1,14 @@
+{
+  "gameId": "spirit-tide-horizon",
+  "platforms": {
+    "playgama": {
+      "enabled": true
+    },
+    "crazy_games": {
+      "enabled": true
+    },
+    "qa_tool": {
+      "enabled": true
+    }
+  }
+}
