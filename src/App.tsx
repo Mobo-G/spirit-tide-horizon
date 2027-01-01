@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { DEFAULT_BIOME } from './data/biomes';
 import { GameLoop } from './engine/GameLoop';
-import { InputManager } from './engine/InputManager';
+import { InputManager, type TouchVisualState } from './engine/InputManager';
 import {
   Renderer,
   vecToDir8,
@@ -12,6 +12,7 @@ import { BOSS_CLEARING, HERO_SPAWN, SdfWorld } from './engine/SdfWorld';
 import { SpriteProcessor } from './engine/SpriteProcessor';
 import { PlatformBridge, type PlatformName } from './platform/PlatformBridge';
 import { MobileDebugHud, type WarpTarget } from './ui/MobileDebugHud';
+import { TouchControlsOverlay } from './ui/TouchControlsOverlay';
 
 const VIRTUAL_H = 288;
 const HERO_SPEED = 135;
@@ -22,6 +23,22 @@ const DEFAULT_OFFSETS: PaperDollOffsets = {
   armorYOffset: 0,
   capeYOffset: 0,
   swordYOffset: 0,
+};
+
+const INITIAL_TOUCH_VISUAL: TouchVisualState = {
+  joystickActive: false,
+  originShiftX: 0,
+  originShiftY: 0,
+  knobOffsetX: 0,
+  knobOffsetY: 0,
+  pressed: {
+    attack: false,
+    parry: false,
+    dodge: false,
+    stance: false,
+    vent: false,
+    interact: false,
+  },
 };
 
 function computeVirtualWidth(width: number, height: number): number {
@@ -76,6 +93,7 @@ export const App: React.FC = () => {
   const [virtualSizeText, setVirtualSizeText] = useState('512x288');
   const [heroPosText, setHeroPosText] = useState(`${HERO_SPAWN.x}, ${HERO_SPAWN.y} (S)`);
   const [lastTouchText, setLastTouchText] = useState<string>('');
+  const [touchVisual, setTouchVisual] = useState<TouchVisualState>(INITIAL_TOUCH_VISUAL);
 
   useEffect(() => {
     showHitboxesRef.current = showHitboxes;
@@ -147,7 +165,6 @@ export const App: React.FC = () => {
         if (canvas.height !== VIRTUAL_H) {
           canvas.height = VIRTUAL_H;
         }
-        inputRef.current?.setVirtualSize(nextW, VIRTUAL_H);
         setVirtualSizeText(`${nextW}x${VIRTUAL_H}`);
       }
     };
@@ -233,11 +250,13 @@ export const App: React.FC = () => {
 
     const world = new SdfWorld(DEFAULT_BIOME);
     const input = new InputManager({
-      onTouchDebug: (vx, vy, pointerType) => {
-        setLastTouchText(`${vx}, ${vy} vpx (${pointerType})`);
+      onTouchDebug: (cx, cy, pointerType) => {
+        setLastTouchText(`${cx}, ${cy} px (${pointerType})`);
+      },
+      onVisualChange: (state) => {
+        setTouchVisual(state);
       },
     });
-    input.setVirtualSize(initialW, VIRTUAL_H);
     input.attach(shell);
 
     const renderer = new Renderer(HERO_SPAWN.x, HERO_SPAWN.y);
@@ -304,7 +323,6 @@ export const App: React.FC = () => {
           world,
           heroRef.current,
           offsetsRef.current,
-          input,
           timeRef.current,
           alpha,
           showHitboxesRef.current
@@ -347,6 +365,12 @@ export const App: React.FC = () => {
       <div className="biome-pill" aria-live="polite">
         {DEFAULT_BIOME.name} • {DEFAULT_BIOME.baseTempC}°C
       </div>
+
+      <TouchControlsOverlay
+        inputManagerRef={inputRef}
+        visualState={touchVisual}
+        visible={!isPortrait && !bridgePaused}
+      />
 
       <MobileDebugHud
         fps={fps}

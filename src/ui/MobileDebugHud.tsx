@@ -133,27 +133,79 @@ export const MobileDebugHud: React.FC<MobileDebugHudProps> = ({
         pointerEvents: 'none',
       }}
     >
-      <button
-        type="button"
-        onClick={() => setOpen((prev) => !prev)}
+      <div
+        data-top-controls="true"
         style={{
           pointerEvents: 'auto',
-          padding: '4px 8px',
-          fontSize: '11px',
-          fontWeight: 700,
-          letterSpacing: '0.05em',
-          color: open ? '#071422' : '#7ee3ff',
-          background: open ? '#7ee3ff' : 'rgba(9, 24, 42, 0.78)',
-          border: '1px solid rgba(126, 227, 255, 0.55)',
-          borderRadius: '4px',
-          cursor: 'pointer',
-          backdropFilter: 'blur(4px)',
+          display: 'flex',
+          alignItems: 'center',
+          gap: '6px',
         }}
-        aria-expanded={open}
-        aria-label="Toggle Debug HUD"
       >
-        [DBG]
-      </button>
+        <button
+          type="button"
+          onClick={() => {
+            try {
+              const doc = document as Document & {
+                webkitFullscreenElement?: Element | null;
+                webkitExitFullscreen?: () => Promise<void> | void;
+              };
+              const el = document.documentElement as HTMLElement & {
+                webkitRequestFullscreen?: () => Promise<void> | void;
+              };
+              if (doc.fullscreenElement || doc.webkitFullscreenElement) {
+                if (typeof doc.exitFullscreen === 'function') {
+                  void doc.exitFullscreen().catch(() => {});
+                } else if (typeof doc.webkitExitFullscreen === 'function') {
+                  void doc.webkitExitFullscreen();
+                }
+              } else if (typeof el.requestFullscreen === 'function') {
+                void el.requestFullscreen().catch(() => {});
+              } else if (typeof el.webkitRequestFullscreen === 'function') {
+                void el.webkitRequestFullscreen();
+              }
+            } catch {
+              // Ignore fullscreen API errors on restricted browsers
+            }
+          }}
+          style={{
+            padding: '4px 7px',
+            fontSize: '11px',
+            fontWeight: 700,
+            color: '#7ee3ff',
+            background: 'rgba(9, 24, 42, 0.78)',
+            border: '1px solid rgba(126, 227, 255, 0.55)',
+            borderRadius: '4px',
+            cursor: 'pointer',
+            backdropFilter: 'blur(4px)',
+          }}
+          aria-label="Toggle Fullscreen"
+          title="Toggle Fullscreen"
+        >
+          [⛶]
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setOpen((prev) => !prev)}
+          style={{
+            padding: '4px 8px',
+            fontSize: '11px',
+            fontWeight: 700,
+            letterSpacing: '0.05em',
+            color: open ? '#071422' : '#7ee3ff',
+            background: open ? '#7ee3ff' : 'rgba(9, 24, 42, 0.78)',
+            border: '1px solid rgba(126, 227, 255, 0.55)',
+            borderRadius: '4px',
+            cursor: 'pointer',
+            backdropFilter: 'blur(4px)',
+          }}
+          aria-expanded={open}
+          aria-label="Toggle Debug HUD"
+        >
+          [DBG]
+        </button>
+      </div>
 
       {open && (
         <div

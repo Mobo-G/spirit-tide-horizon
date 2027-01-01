@@ -355,6 +355,7 @@ function processLoadedImage(def: Phase1AssetSheetDef, img: HTMLImageElement): Pr
 
 class SpriteProcessorImpl {
   private readonly sheets = new Map<string, ProcessedSheet>();
+  private readonly dataUrlCache = new Map<string, string>();
   private readonly readyListeners = new Set<ReadyListener>();
   private ready = false;
   private loadingPromise: Promise<void> | null = null;
@@ -388,6 +389,12 @@ class SpriteProcessorImpl {
           const img = await loadImageWithRetry(def.src, MAX_RETRIES);
           const processed = processLoadedImage(def, img);
           this.sheets.set(def.key, processed);
+          // Clear any cached fallback data-URLs for this sheet
+          for (const k of Array.from(this.dataUrlCache.keys())) {
+            if (k.startsWith(`${def.key}:`)) {
+              this.dataUrlCache.delete(k);
+            }
+          }
         } catch (err) {
           console.warn('[SpriteProcessor]', err);
           // Fallback already seeded in map
@@ -502,6 +509,72 @@ class SpriteProcessorImpl {
       Math.round(dw),
       Math.round(dh)
     );
+  }
+
+  /**
+   * Returns raw ImageData for a single un-trimmed sprite cell (or null if unavailable).
+   */
+  public getCellImageData(key: string, col: number, row: number): ImageData | null {
+    const sheet = this.sheets.get(key);
+    if (!sheet) return null;
+    const c = Math.max(0, Math.min(sheet.def.cols - 1, Math.floor(col)));
+    const r = Math.max(0, Math.min(sheet.def.rows - 1, Math.floor(row)));
+    const ctx = sheet.canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return null;
+    return ctx.getImageData(c * sheet.cellW, r * sheet.cellH, sheet.cellW, sheet.cellH);
+  }
+
+  /**
+   * Exports a crisp chroma-keyed PNG data URL for a sprite cell (optionally trimmed
+   * to cluster-filtered opaque bounds and centered inside a square canvas).
+   */
+  public getCellDataUrl(key: string, col: number, row: number, trim = true): string | null {
+    const cacheKey = `${key}:${col}:${row}:${trim ? 1 : 0}`;
+    const cached = this.dataUrlCache.get(cacheKey);
+    if (cached) return cached;
+
+    const sheet = this.sheets.get(key);
+    if (!sheet) return null;
+    const c = Math.max(0, Math.min(sheet.def.cols - 1, Math.floor(col)));
+    const r = Math.max(0, Math.min(sheet.def.rows - 1, Math.floor(row)));
+
+    const out = document.createElement('canvas');
+    if (trim) {
+      const b = this.getBounds(key, c, r);
+      if (!b.valid) return null;
+      const side = Math.max(b.sw, b.sh);
+      out.width = side;
+      out.height = side;
+      const octx = out.getContext('2d');
+      if (!octx) return null;
+      octx.imageSmoothingEnabled = false;
+      const ox = Math.floor((side - b.sw) / 2);
+      const oy = Math.floor((side - b.sh) / 2);
+      octx.drawImage(sheet.canvas, b.sx, b.sy, b.sw, b.sh, ox, oy, b.sw, b.sh);
+    } else {
+      out.width = sheet.cellW;
+      out.height = sheet.cellH;
+      const octx = out.getContext('2d');
+      if (!octx) return null;
+      octx.imageSmoothingEnabled = false;
+      octx.drawImage(
+        sheet.canvas,
+        c * sheet.cellW,
+        r * sheet.cellH,
+        sheet.cellW,
+        sheet.cellH,
+        0,
+        0,
+        sheet.cellW,
+        sheet.cellH
+      );
+    }
+
+    const url = out.toDataURL('image/png');
+    if (!sheet.isFallback) {
+      this.dataUrlCache.set(cacheKey, url);
+    }
+    return url;
   }
 }
 

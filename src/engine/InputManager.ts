@@ -1,5 +1,3 @@
-import { SpriteProcessor } from './SpriteProcessor';
-
 export type TouchActionId =
   | 'attack'
   | 'parry'
@@ -8,19 +6,15 @@ export type TouchActionId =
   | 'vent'
   | 'interact';
 
-export interface TouchButtonLayout {
-  id: TouchActionId;
-  label: string;
-  row: number;
-  col: number;
-  /** Center X in virtual canvas px */
-  cx: number;
-  /** Center Y in virtual canvas px */
-  cy: number;
-  /** Diameter in virtual canvas px */
-  size: number;
-  /** Active touch hit radius (size/2 + 6 vpx hit slop) */
-  hitRadius: number;
+export interface TouchVisualState {
+  joystickActive: boolean;
+  /** Offset in CSS px relative to joystick rest center (clamped within left 45% safe zone) */
+  originShiftX: number;
+  originShiftY: number;
+  /** Knob displacement in CSS px relative to active ring center */
+  knobOffsetX: number;
+  knobOffsetY: number;
+  pressed: Record<TouchActionId, boolean>;
 }
 
 export interface InputSnapshot {
@@ -28,7 +22,6 @@ export interface InputSnapshot {
   moveY: number;
   buttons: Record<TouchActionId, boolean>;
   justPressed: Record<TouchActionId, boolean>;
-  lastVirtualTouch: { x: number; y: number } | null;
 }
 
 /** Exact (row, col) map for ui_mobile_controls.png */
@@ -51,12 +44,11 @@ export const UI_CONTROL_CELLS = {
   pause: { row: 3, col: 3 },
 } as const;
 
-const JOYSTICK_OUTER_RADIUS = 32;
-const JOYSTICK_KNOB_RADIUS = 13;
-const JOYSTICK_DEADZONE = 5;
-const JOYSTICK_MAX_TRAVEL = 26;
-const SAFE_PADDING_VPX = 8;
-const HIT_SLOP_VPX = 6;
+export const JOYSTICK_OUTER_CSS = 112;
+export const JOYSTICK_KNOB_CSS = 48;
+const JOYSTICK_DEADZONE_CSS = 8;
+const JOYSTICK_MAX_TRAVEL_CSS = 36;
+const BUTTON_HIT_SLOP_CSS = 8;
 
 const ACTION_IDS: TouchActionId[] = [
   'attack',
@@ -80,39 +72,46 @@ function createActionFlags(): Record<TouchActionId, boolean> {
 
 export class InputManager {
   private shellEl: HTMLElement | null = null;
-  private virtualW = 512;
-  private virtualH = 288;
+  private joystickRestEl: HTMLElement | null = null;
+  private buttonElements = new Map<TouchActionId, HTMLElement>();
 
   private keys = new Set<string>();
   private stickPointerId: number | null = null;
-  private stickOriginX = 0;
-  private stickOriginY = 0;
-  private stickKnobX = 0;
-  private stickKnobY = 0;
+  private stickOriginClientX = 0;
+  private stickOriginClientY = 0;
+  private stickShiftX = 0;
+  private stickShiftY = 0;
+  private stickKnobOffsetX = 0;
+  private stickKnobOffsetY = 0;
   private stickVecX = 0;
   private stickVecY = 0;
 
   private buttonPointers = new Map<number, TouchActionId>();
   private buttonsDown = createActionFlags();
   private buttonsPrev = createActionFlags();
-  private lastVirtualTouch: { x: number; y: number } | null = null;
-  private onTouchDebug?: (vx: number, vy: number, pointerType: string) => void;
 
-  private buttonLayouts: TouchButtonLayout[] = [];
+  private onTouchDebug?: (cx: number, cy: number, pointerType: string) => void;
+  private onVisualChange?: (state: TouchVisualState) => void;
   private attached = false;
 
   constructor(options?: {
-    onTouchDebug?: (vx: number, vy: number, pointerType: string) => void;
+    onTouchDebug?: (cx: number, cy: number, pointerType: string) => void;
+    onVisualChange?: (state: TouchVisualState) => void;
   }) {
     this.onTouchDebug = options?.onTouchDebug;
-    this.recomputeButtonLayouts();
+    this.onVisualChange = options?.onVisualChange;
   }
 
-  public setVirtualSize(virtualW: number, virtualH: number): void {
-    if (this.virtualW === virtualW && this.virtualH === virtualH) return;
-    this.virtualW = virtualW;
-    this.virtualH = virtualH;
-    this.recomputeButtonLayouts();
+  public registerJoystickRest(el: HTMLElement | null): void {
+    this.joystickRestEl = el;
+  }
+
+  public registerButtonElement(id: TouchActionId, el: HTMLElement | null): void {
+    if (el) {
+      this.buttonElements.set(id, el);
+    } else {
+      this.buttonElements.delete(id);
+    }
   }
 
   public attach(shellEl: HTMLElement): void {
@@ -145,165 +144,132 @@ export class InputManager {
   }
 
   public resetAllPointers(): void {
+    const changed =
+      this.stickPointerId !== null ||
+      this.buttonPointers.size > 0 ||
+      this.stickKnobOffsetX !== 0 ||
+      this.stickKnobOffsetY !== 0;
+
     this.stickPointerId = null;
+    this.stickShiftX = 0;
+    this.stickShiftY = 0;
+    this.stickKnobOffsetX = 0;
+    this.stickKnobOffsetY = 0;
     this.stickVecX = 0;
     this.stickVecY = 0;
-    this.stickKnobX = this.stickOriginX;
-    this.stickKnobY = this.stickOriginY;
     this.buttonPointers.clear();
     for (const id of ACTION_IDS) {
       this.buttonsDown[id] = false;
     }
+
+    if (changed) {
+      this.emitVisual();
+    }
   }
 
-  public getButtonLayouts(): readonly TouchButtonLayout[] {
-    return this.buttonLayouts;
+  public getVisualState(): TouchVisualState {
+    return {
+      joystickActive: this.stickPointerId !== null,
+      originShiftX: this.stickShiftX,
+      originShiftY: this.stickShiftY,
+      knobOffsetX: this.stickKnobOffsetX,
+      knobOffsetY: this.stickKnobOffsetY,
+      pressed: { ...this.buttonsDown },
+    };
   }
 
-  public isJoystickActive(): boolean {
-    return this.stickPointerId !== null;
+  private emitVisual(): void {
+    this.onVisualChange?.(this.getVisualState());
   }
 
-  private recomputeButtonLayouts(): void {
-    const right = this.virtualW - SAFE_PADDING_VPX;
-    const bottom = this.virtualH - SAFE_PADDING_VPX;
+  private hitTestButton(clientX: number, clientY: number): TouchActionId | null {
+    let bestId: TouchActionId | null = null;
+    let bestDist = Infinity;
 
-    // Ergonomic bottom-right arc (Attack 40, Parry & Dodge 32, Stance/Vent/Interact 26)
-    const atkSize = 40;
-    const midSize = 32;
-    const smSize = 26;
-
-    const specs: Array<{
-      id: TouchActionId;
-      label: string;
-      cell: { row: number; col: number };
-      cx: number;
-      cy: number;
-      size: number;
-    }> = [
-      {
-        id: 'attack',
-        label: 'ATK',
-        cell: UI_CONTROL_CELLS.attack,
-        cx: right - 26,
-        cy: bottom - 26,
-        size: atkSize,
-      },
-      {
-        id: 'dodge',
-        label: 'DDG',
-        cell: UI_CONTROL_CELLS.dodge,
-        cx: right - 68,
-        cy: bottom - 20,
-        size: midSize,
-      },
-      {
-        id: 'parry',
-        label: 'PRY',
-        cell: UI_CONTROL_CELLS.parry,
-        cx: right - 20,
-        cy: bottom - 70,
-        size: midSize,
-      },
-      {
-        id: 'interact',
-        label: 'ACT',
-        cell: UI_CONTROL_CELLS.interact,
-        cx: right - 62,
-        cy: bottom - 60,
-        size: smSize,
-      },
-      {
-        id: 'stance',
-        label: 'STN',
-        cell: UI_CONTROL_CELLS.stance,
-        cx: right - 98,
-        cy: bottom - 34,
-        size: smSize,
-      },
-      {
-        id: 'vent',
-        label: 'VNT',
-        cell: UI_CONTROL_CELLS.vent,
-        cx: right - 54,
-        cy: bottom - 96,
-        size: smSize,
-      },
-    ];
-
-    this.buttonLayouts = specs.map((s) => ({
-      id: s.id,
-      label: s.label,
-      row: s.cell.row,
-      col: s.cell.col,
-      cx: s.cx,
-      cy: s.cy,
-      size: s.size,
-      hitRadius: s.size * 0.5 + HIT_SLOP_VPX,
-    }));
-  }
-
-  private toVirtualCoords(clientX: number, clientY: number): { vx: number; vy: number } {
-    if (!this.shellEl) return { vx: clientX, vy: clientY };
-    const rect = this.shellEl.getBoundingClientRect();
-    const w = Math.max(1, rect.width);
-    const h = Math.max(1, rect.height);
-    const vx = ((clientX - rect.left) / w) * this.virtualW;
-    const vy = ((clientY - rect.top) / h) * this.virtualH;
-    return { vx, vy };
-  }
-
-  private hitTestButton(vx: number, vy: number): TouchButtonLayout | null {
-    for (let i = 0; i < this.buttonLayouts.length; i++) {
-      const btn = this.buttonLayouts[i];
-      const d = Math.hypot(vx - btn.cx, vy - btn.cy);
-      if (d <= btn.hitRadius) {
-        return btn;
+    for (const [id, el] of this.buttonElements.entries()) {
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) continue;
+      const cx = rect.left + rect.width * 0.5;
+      const cy = rect.top + rect.height * 0.5;
+      const radius = Math.max(rect.width, rect.height) * 0.5 + BUTTON_HIT_SLOP_CSS;
+      const dist = Math.hypot(clientX - cx, clientY - cy);
+      if (dist <= radius && dist < bestDist) {
+        bestDist = dist;
+        bestId = id;
       }
     }
-    return null;
+
+    return bestId;
   }
 
   private readonly handlePointerDown = (event: PointerEvent): void => {
     const target = event.target as HTMLElement | null;
-    if (target && target.closest('[data-debug-hud="true"]')) {
+    if (
+      target &&
+      (target.closest('[data-debug-hud="true"]') || target.closest('[data-top-controls="true"]'))
+    ) {
       return;
     }
+    if (!this.shellEl) return;
 
-    const { vx, vy } = this.toVirtualCoords(event.clientX, event.clientY);
-    this.lastVirtualTouch = { x: Math.round(vx), y: Math.round(vy) };
-    this.onTouchDebug?.(this.lastVirtualTouch.x, this.lastVirtualTouch.y, event.pointerType);
+    const shellRect = this.shellEl.getBoundingClientRect();
+    const relX = event.clientX - shellRect.left;
+    const isLeftZone = relX <= shellRect.width * 0.45;
 
-    const isLeftZone = vx <= this.virtualW * 0.45;
+    this.onTouchDebug?.(
+      Math.round(event.clientX),
+      Math.round(event.clientY),
+      event.pointerType
+    );
+
     if (isLeftZone) {
       if (this.stickPointerId === null) {
         event.preventDefault();
         this.stickPointerId = event.pointerId;
-        this.stickOriginX = Math.max(
-          JOYSTICK_OUTER_RADIUS + 4,
-          Math.min(this.virtualW * 0.42, vx)
+
+        const halfOuter = JOYSTICK_OUTER_CSS * 0.5;
+        const clampedX = Math.max(
+          shellRect.left + halfOuter + 8,
+          Math.min(shellRect.left + shellRect.width * 0.42, event.clientX)
         );
-        this.stickOriginY = Math.max(
-          JOYSTICK_OUTER_RADIUS + 20,
-          Math.min(this.virtualH - JOYSTICK_OUTER_RADIUS - 4, vy)
+        const clampedY = Math.max(
+          shellRect.top + halfOuter + 44,
+          Math.min(shellRect.bottom - halfOuter - 8, event.clientY)
         );
-        this.stickKnobX = this.stickOriginX;
-        this.stickKnobY = this.stickOriginY;
+
+        this.stickOriginClientX = clampedX;
+        this.stickOriginClientY = clampedY;
+
+        if (this.joystickRestEl) {
+          const restRect = this.joystickRestEl.getBoundingClientRect();
+          const restCx = restRect.left + restRect.width * 0.5;
+          const restCy = restRect.top + restRect.height * 0.5;
+          this.stickShiftX = clampedX - restCx;
+          this.stickShiftY = clampedY - restCy;
+        } else {
+          this.stickShiftX = 0;
+          this.stickShiftY = 0;
+        }
+
+        this.stickKnobOffsetX = 0;
+        this.stickKnobOffsetY = 0;
         this.stickVecX = 0;
         this.stickVecY = 0;
+        this.emitVisual();
       }
       return;
     }
 
-    // Right 55% zone: test ergonomic touch buttons
-    const hit = this.hitTestButton(vx, vy);
-    if (hit) {
+    // Right 55% zone: test exact DOM getBoundingClientRect() hitboxes
+    const hitId = this.hitTestButton(event.clientX, event.clientY);
+    if (hitId) {
       event.preventDefault();
-      this.buttonPointers.set(event.pointerId, hit.id);
-      this.buttonsDown[hit.id] = true;
+      this.buttonPointers.set(event.pointerId, hitId);
+      this.buttonsDown[hitId] = true;
       if (event.pointerType === 'touch' && typeof navigator !== 'undefined' && navigator.vibrate) {
         navigator.vibrate(8);
       }
+      this.emitVisual();
     }
   };
 
@@ -311,27 +277,28 @@ export class InputManager {
     if (event.pointerId !== this.stickPointerId) return;
     event.preventDefault();
 
-    const { vx, vy } = this.toVirtualCoords(event.clientX, event.clientY);
-    const dx = vx - this.stickOriginX;
-    const dy = vy - this.stickOriginY;
+    const dx = event.clientX - this.stickOriginClientX;
+    const dy = event.clientY - this.stickOriginClientY;
     const dist = Math.hypot(dx, dy);
 
-    if (dist <= JOYSTICK_DEADZONE) {
-      this.stickKnobX = this.stickOriginX + dx;
-      this.stickKnobY = this.stickOriginY + dy;
+    if (dist <= JOYSTICK_DEADZONE_CSS) {
+      this.stickKnobOffsetX = dx;
+      this.stickKnobOffsetY = dy;
       this.stickVecX = 0;
       this.stickVecY = 0;
+      this.emitVisual();
       return;
     }
 
-    const clamped = Math.min(JOYSTICK_MAX_TRAVEL, dist);
+    const clamped = Math.min(JOYSTICK_MAX_TRAVEL_CSS, dist);
     const nx = dx / dist;
     const ny = dy / dist;
-    this.stickKnobX = this.stickOriginX + nx * clamped;
-    this.stickKnobY = this.stickOriginY + ny * clamped;
-    const mag = (clamped - JOYSTICK_DEADZONE) / (JOYSTICK_MAX_TRAVEL - JOYSTICK_DEADZONE);
+    this.stickKnobOffsetX = nx * clamped;
+    this.stickKnobOffsetY = ny * clamped;
+    const mag = (clamped - JOYSTICK_DEADZONE_CSS) / (JOYSTICK_MAX_TRAVEL_CSS - JOYSTICK_DEADZONE_CSS);
     this.stickVecX = nx * Math.max(0, Math.min(1, mag));
     this.stickVecY = ny * Math.max(0, Math.min(1, mag));
+    this.emitVisual();
   };
 
   private readonly handlePointerUp = (event: PointerEvent): void => {
@@ -343,18 +310,22 @@ export class InputManager {
   };
 
   private releasePointer(pointerId: number): void {
+    let changed = false;
+
     if (pointerId === this.stickPointerId) {
       this.stickPointerId = null;
+      this.stickShiftX = 0;
+      this.stickShiftY = 0;
+      this.stickKnobOffsetX = 0;
+      this.stickKnobOffsetY = 0;
       this.stickVecX = 0;
       this.stickVecY = 0;
-      this.stickKnobX = this.stickOriginX;
-      this.stickKnobY = this.stickOriginY;
+      changed = true;
     }
 
     const btnId = this.buttonPointers.get(pointerId);
     if (btnId) {
       this.buttonPointers.delete(pointerId);
-      // Only clear if no other active pointer holds this same action
       let stillHeld = false;
       for (const held of this.buttonPointers.values()) {
         if (held === btnId) {
@@ -365,6 +336,11 @@ export class InputManager {
       if (!stillHeld) {
         this.buttonsDown[btnId] = false;
       }
+      changed = true;
+    }
+
+    if (changed) {
+      this.emitVisual();
     }
   }
 
@@ -407,7 +383,6 @@ export class InputManager {
     let moveX = this.stickVecX;
     let moveY = this.stickVecY;
 
-    // Desktop WASD / Arrows fallback
     let kx = 0;
     let ky = 0;
     if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) kx -= 1;
@@ -446,88 +421,6 @@ export class InputManager {
       moveY,
       buttons,
       justPressed,
-      lastVirtualTouch: this.lastVirtualTouch,
     };
-  }
-
-  /**
-   * Draws virtual-pixel-sized dynamic floating joystick & ergonomic action buttons.
-   */
-  public renderTouchOverlay(ctx: CanvasRenderingContext2D): void {
-    // Left floating joystick (visible dynamically while held, subtle hint ring when idle)
-    const ringDiam = JOYSTICK_OUTER_RADIUS * 2;
-    const knobDiam = JOYSTICK_KNOB_RADIUS * 2;
-
-    if (this.stickPointerId !== null) {
-      ctx.save();
-      ctx.globalAlpha = 0.72;
-      SpriteProcessor.drawCell(
-        ctx,
-        'ui_mobile_controls',
-        UI_CONTROL_CELLS.joystickRing.col,
-        UI_CONTROL_CELLS.joystickRing.row,
-        this.stickOriginX - JOYSTICK_OUTER_RADIUS,
-        this.stickOriginY - JOYSTICK_OUTER_RADIUS,
-        ringDiam,
-        ringDiam
-      );
-      ctx.globalAlpha = 0.92;
-      SpriteProcessor.drawCell(
-        ctx,
-        'ui_mobile_controls',
-        UI_CONTROL_CELLS.joystickKnob.col,
-        UI_CONTROL_CELLS.joystickKnob.row,
-        this.stickKnobX - JOYSTICK_KNOB_RADIUS,
-        this.stickKnobY - JOYSTICK_KNOB_RADIUS,
-        knobDiam,
-        knobDiam
-      );
-      ctx.restore();
-    } else {
-      // Subtle translucent rest indicator in bottom-left safe area
-      ctx.save();
-      ctx.globalAlpha = 0.24;
-      SpriteProcessor.drawCell(
-        ctx,
-        'ui_mobile_controls',
-        UI_CONTROL_CELLS.joystickRing.col,
-        UI_CONTROL_CELLS.joystickRing.row,
-        SAFE_PADDING_VPX + 6,
-        this.virtualH - SAFE_PADDING_VPX - ringDiam - 6,
-        ringDiam,
-        ringDiam
-      );
-      ctx.restore();
-    }
-
-    // Right ergonomic arc buttons
-    for (let i = 0; i < this.buttonLayouts.length; i++) {
-      const btn = this.buttonLayouts[i];
-      const pressed = this.buttonsDown[btn.id];
-      const drawSize = pressed ? btn.size - 2 : btn.size;
-      const half = drawSize * 0.5;
-
-      ctx.save();
-      ctx.globalAlpha = pressed ? 0.96 : 0.76;
-      SpriteProcessor.drawCell(
-        ctx,
-        'ui_mobile_controls',
-        btn.col,
-        btn.row,
-        btn.cx - half,
-        btn.cy - half,
-        drawSize,
-        drawSize
-      );
-
-      if (pressed) {
-        ctx.strokeStyle = 'rgba(255, 244, 179, 0.9)';
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.arc(Math.round(btn.cx), Math.round(btn.cy), half + 1, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
   }
 }

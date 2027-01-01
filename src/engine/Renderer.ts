@@ -9,7 +9,6 @@ import {
   type WorldProp,
 } from './SdfWorld';
 import { SpriteProcessor } from './SpriteProcessor';
-import type { InputManager } from './InputManager';
 
 export interface PaperDollOffsets {
   hairYOffset: number;
@@ -34,9 +33,18 @@ export interface HeroRenderState {
 const WALK_SEQUENCE = [1, 2, 3, 2] as const;
 const WALK_FPS = 9;
 const HERO_TARGET_HEIGHT_VPX = 38;
-const SWORD_SCALE_RATIO = 0.72;
+const BASE_SWORD_SCALE_RATIO = 0.72;
+const SWORD_SCALE_RATIO = 0.90;
+const HILT_SCALE_COMP = SWORD_SCALE_RATIO / BASE_SWORD_SCALE_RATIO;
 const CAMERA_SPRING_K = 8.5;
-const SHADOW_ALPHA = 0.42;
+
+const HERO_SHADOW_W = 24;
+const HERO_SHADOW_H = 12;
+const HERO_SHADOW_ALPHA = 0.46;
+
+const TREE_SHADOW_W = 44;
+const TREE_SHADOW_H = 18;
+const TREE_SHADOW_ALPHA = 0.36;
 
 /**
  * Verified 8-direction mapping:
@@ -90,7 +98,6 @@ export class Renderer {
     world: SdfWorld,
     hero: HeroRenderState,
     offsets: PaperDollOffsets,
-    input: InputManager,
     timeSec: number,
     alpha: number,
     showHitboxes: boolean
@@ -101,7 +108,7 @@ export class Renderer {
     const camLeft = Math.floor(this.camX - viewW / 2);
     const camTop = Math.floor(this.camY * Y_SCALE - viewH / 2);
 
-    // 1. Infinite deep ocean + 1:1 pre-baked island + animated foam/glints
+    // 1. Infinite seamless deep ocean + 1:1 pre-baked continuous SDF island + glints/foam
     world.renderGroundAndOcean(ctx, this.camX, this.camY, viewW, viewH, timeSec);
 
     const heroWorldX = hero.prevX + (hero.x - hero.prevX) * alpha;
@@ -112,14 +119,13 @@ export class Renderer {
     // 2. Collect Y-sorted ground shadows, foliage, props, and hero
     const drawList: DrawableItem[] = [];
 
-    // Ground decals / shadows pass for props
     for (let i = 0; i < world.props.length; i++) {
       const prop = world.props[i];
       const sx = Math.round(prop.x - camLeft);
       const sy = Math.round(prop.y * Y_SCALE - camTop);
 
-      // Viewport culling with generous margin for tall trees
-      if (sx < -96 || sx > viewW + 96 || sy < -120 || sy > viewH + 120) {
+      // Generous viewport cull margin for 84-94 vpx tall oak trees
+      if (sx < -112 || sx > viewW + 112 || sy < -136 || sy > viewH + 136) {
         continue;
       }
 
@@ -153,16 +159,13 @@ export class Renderer {
       drawList[i].draw();
     }
 
-    // 3. Soft warm flicker glow around the Hub Campfire & Paper Lanterns
-    this.drawWarmLightHalos(ctx, world, camLeft, camTop, viewW, viewH, timeSec);
+    // 3. Campfire embers + warm amber/gold halos + pulsing cyan Seal Obelisk aura
+    this.drawPropLightingAndParticles(ctx, world, camLeft, camTop, viewW, viewH, timeSec);
 
     // 4. Optional Geometry Hitbox Overlay
     if (showHitboxes) {
       this.drawDebugOverlay(ctx, world, heroWorldX, heroWorldY, hero.radius, camLeft, camTop);
     }
-
-    // 5. Virtual-pixel mobile touch controls
-    input.renderTouchOverlay(ctx);
   }
 
   private drawPropShadow(
@@ -171,10 +174,26 @@ export class Renderer {
     sx: number,
     sy: number
   ): void {
-    const sw = Math.max(8, Math.round(prop.radius * 2.4));
-    const sh = Math.max(4, Math.round(prop.radius * 1.2));
+    let sw: number;
+    let sh: number;
+    let alpha: number;
+
+    if (prop.kind === 'tree') {
+      sw = TREE_SHADOW_W;
+      sh = TREE_SHADOW_H;
+      alpha = TREE_SHADOW_ALPHA;
+    } else if (prop.kind === 'campfire') {
+      sw = 34;
+      sh = 14;
+      alpha = 0.34;
+    } else {
+      sw = Math.max(10, Math.round(prop.radius * 2.4));
+      sh = Math.max(5, Math.round(prop.radius * 1.2));
+      alpha = 0.38;
+    }
+
     ctx.save();
-    ctx.globalAlpha = SHADOW_ALPHA;
+    ctx.globalAlpha = alpha;
     SpriteProcessor.drawCell(
       ctx,
       'vfx_shadows_decals',
@@ -199,7 +218,6 @@ export class Renderer {
   ): number {
     if (prop.kind !== 'tree') return 1.0;
 
-    // Fade canopy smoothly to 0.42 whenever hero stands behind (hero.y <= tree.y) and overlaps canopy rect
     const bounds = SpriteProcessor.getBounds(prop.sheetKey, 0, prop.row);
     const scale = prop.drawHeight / Math.max(1, bounds.sh);
     const drawW = Math.round(bounds.sw * scale);
@@ -207,15 +225,15 @@ export class Renderer {
     const left = treeScreenX - drawW * 0.5;
     const right = treeScreenX + drawW * 0.5;
     const top = treeScreenY - drawH;
-    const bottom = treeScreenY - 8;
+    const bottom = treeScreenY - 12;
 
     const overlapping =
       heroWorldY <= prop.y &&
-      heroScreenX + 10 >= left &&
-      heroScreenX - 10 <= right &&
+      heroScreenX + 12 >= left &&
+      heroScreenX - 12 <= right &&
       heroScreenY >= top &&
-      heroScreenY - 36 <= bottom &&
-      Math.hypot(heroWorldX - prop.x, heroWorldY - prop.y) < 110;
+      heroScreenY - 38 <= bottom &&
+      Math.hypot(heroWorldX - prop.x, heroWorldY - prop.y) < 130;
 
     const target = overlapping ? 0.42 : 1.0;
     const prev = this.treeAlphas.get(prop.id) ?? 1.0;
@@ -232,12 +250,20 @@ export class Renderer {
     timeSec: number,
     alpha: number
   ): void {
-    const col = prop.animated
-      ? Math.floor(timeSec * prop.animFps + prop.phase) % 4
-      : prop.col;
+    let col = prop.col;
+    if (prop.animated) {
+      if (prop.animCols && prop.animCols.length > 0) {
+        const idx = Math.floor(timeSec * prop.animFps + prop.phase) % prop.animCols.length;
+        col = prop.animCols[idx];
+      } else {
+        col = Math.floor(timeSec * prop.animFps + prop.phase) % 4;
+      }
+    }
 
     const bounds = SpriteProcessor.getBounds(prop.sheetKey, col, prop.row);
-    const scale = prop.drawHeight / Math.max(1, bounds.sh);
+    const scale = prop.drawWidth
+      ? prop.drawWidth / Math.max(1, bounds.sw)
+      : prop.drawHeight / Math.max(1, bounds.sh);
 
     if (alpha < 0.999) {
       ctx.save();
@@ -273,10 +299,19 @@ export class Renderer {
     const bodyH = bodyBounds.sh * heroScale;
     const bodyTopY = ry - bodyH;
 
-    // 1. Ground shadow (explicitly 22 x 11 vpx centered at (rx, ry), globalAlpha = 0.42)
+    // 1. Ground shadow (24 x 12 vpx centered at (rx, ry), globalAlpha = 0.46)
     ctx.save();
-    ctx.globalAlpha = SHADOW_ALPHA;
-    SpriteProcessor.drawCell(ctx, 'vfx_shadows_decals', 0, 0, rx - 11, ry - 5, 22, 11);
+    ctx.globalAlpha = HERO_SHADOW_ALPHA;
+    SpriteProcessor.drawCell(
+      ctx,
+      'vfx_shadows_decals',
+      0,
+      0,
+      rx - Math.round(HERO_SHADOW_W * 0.5),
+      ry - Math.round(HERO_SHADOW_H * 0.5),
+      HERO_SHADOW_W,
+      HERO_SHADOW_H
+    );
     ctx.restore();
 
     const drawCape = () => {
@@ -341,17 +376,15 @@ export class Renderer {
         'hero_weapon_sword',
         frameCol,
         dir,
-        rx + anchor.handDx + anchor.hiltOx,
-        bodyTopY + bodyH * 0.56 + anchor.handDy + anchor.hiltOy + offsets.swordYOffset,
+        rx + anchor.handDx + anchor.hiltOx * HILT_SCALE_COMP,
+        bodyTopY + bodyH * 0.56 + anchor.handDy + anchor.hiltOy * HILT_SCALE_COMP + offsets.swordYOffset,
         swordScale,
         0.5,
         0.5
       );
     };
 
-    // Directional Z-Order Flip:
-    //  NW(5), N(6), NE(7): Shadow -> Sword -> Body -> Armor -> Hair/Scarf -> Cape
-    //  E(0), SE(1), S(2), SW(3), W(4): Shadow -> Cape -> Body -> Armor -> Hair/Scarf -> Sword
+    // Directional Z-Order Flip
     if (anchor.behindBody) {
       drawSword();
       drawBody();
@@ -367,7 +400,7 @@ export class Renderer {
     }
   }
 
-  private drawWarmLightHalos(
+  private drawPropLightingAndParticles(
     ctx: CanvasRenderingContext2D,
     world: SdfWorld,
     camLeft: number,
@@ -378,22 +411,71 @@ export class Renderer {
   ): void {
     for (let i = 0; i < world.props.length; i++) {
       const prop = world.props[i];
-      if (prop.kind !== 'campfire' && prop.kind !== 'lantern') continue;
+      if (prop.kind !== 'campfire' && prop.kind !== 'lantern' && prop.kind !== 'obelisk') {
+        continue;
+      }
 
       const sx = Math.round(prop.x - camLeft);
-      const sy = Math.round(prop.y * Y_SCALE - camTop) - 10;
-      if (sx < -60 || sx > viewW + 60 || sy < -60 || sy > viewH + 60) continue;
+      const baseSy = Math.round(prop.y * Y_SCALE - camTop);
+      if (sx < -80 || sx > viewW + 80 || baseSy < -96 || baseSy > viewH + 80) continue;
 
-      const flicker = 0.85 + Math.sin(timeSec * 8.5 + prop.phase) * 0.15;
-      const r = (prop.kind === 'campfire' ? 38 : 22) * flicker;
-      const grad = ctx.createRadialGradient(sx, sy, 2, sx, sy, r);
-      grad.addColorStop(0, 'rgba(255, 200, 100, 0.22)');
-      grad.addColorStop(1, 'rgba(255, 160, 50, 0)');
-      ctx.save();
-      ctx.globalCompositeOperation = 'lighter';
-      ctx.fillStyle = grad;
-      ctx.fillRect(Math.round(sx - r), Math.round(sy - r), Math.round(r * 2), Math.round(r * 2));
-      ctx.restore();
+      if (prop.kind === 'campfire') {
+        // Warm flickering radial amber glow (radius 56 vpx, alpha 0.24)
+        const sy = baseSy - 10;
+        const flicker = 0.92 + Math.sin(timeSec * 9.5) * 0.05 + Math.sin(timeSec * 16.3) * 0.03;
+        const r = 56 * flicker;
+        const grad = ctx.createRadialGradient(sx, sy, 4, sx, sy, r);
+        grad.addColorStop(0, 'rgba(255, 196, 86, 0.24)');
+        grad.addColorStop(0.55, 'rgba(255, 132, 36, 0.12)');
+        grad.addColorStop(1, 'rgba(255, 110, 20, 0)');
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.fillStyle = grad;
+        ctx.fillRect(Math.round(sx - r), Math.round(sy - r), Math.round(r * 2), Math.round(r * 2));
+        ctx.restore();
+
+        // 8 rising 2px orange/gold pixel ember particles
+        for (let e = 0; e < 8; e++) {
+          const cycle = (timeSec * (0.65 + (e % 3) * 0.18) + e * 0.137) % 1;
+          const ex = Math.round(
+            sx + Math.sin(timeSec * 3.2 + e * 2.1) * (4 + cycle * 6) + (e - 3.5) * 1.4
+          );
+          const ey = Math.round(sy - 4 - cycle * 34);
+          const alpha = (1 - cycle) * 0.95;
+          ctx.fillStyle =
+            e % 2 === 0
+              ? `rgba(255, 218, 92, ${alpha.toFixed(2)})`
+              : `rgba(255, 126, 42, ${alpha.toFixed(2)})`;
+          ctx.fillRect(ex, ey, 2, 2);
+        }
+      } else if (prop.kind === 'lantern') {
+        // Soft golden hanging lantern glow halo (radius 28 vpx, alpha 0.22)
+        const sy = baseSy - 28;
+        const flicker = 0.94 + Math.sin(timeSec * 6.5 + prop.phase) * 0.06;
+        const r = 28 * flicker;
+        const grad = ctx.createRadialGradient(sx, sy, 2, sx, sy, r);
+        grad.addColorStop(0, 'rgba(255, 224, 128, 0.22)');
+        grad.addColorStop(0.6, 'rgba(255, 178, 72, 0.09)');
+        grad.addColorStop(1, 'rgba(255, 150, 40, 0)');
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.fillStyle = grad;
+        ctx.fillRect(Math.round(sx - r), Math.round(sy - r), Math.round(r * 2), Math.round(r * 2));
+        ctx.restore();
+      } else if (prop.kind === 'obelisk') {
+        // Subtle pulsing cyan aura around the Seal Obelisk
+        const sy = baseSy - 32;
+        const pulse = 0.5 + 0.5 * Math.sin(timeSec * 2.4);
+        const r = 34 + pulse * 10;
+        const grad = ctx.createRadialGradient(sx, sy, 4, sx, sy, r);
+        grad.addColorStop(0, `rgba(92, 232, 255, ${(0.18 + pulse * 0.14).toFixed(2)})`);
+        grad.addColorStop(1, 'rgba(40, 180, 220, 0)');
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.fillStyle = grad;
+        ctx.fillRect(Math.round(sx - r), Math.round(sy - r), Math.round(r * 2), Math.round(r * 2));
+        ctx.restore();
+      }
     }
   }
 
@@ -408,7 +490,7 @@ export class Renderer {
   ): void {
     ctx.save();
 
-    // Hub 160px safe-zone ellipse (oblique Y_SCALE)
+    // Hub 160px safe-zone ellipse
     ctx.strokeStyle = 'rgba(110, 242, 165, 0.55)';
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -478,8 +560,6 @@ export class Renderer {
     ctx.moveTo(hx, hy);
     ctx.lineTo(Math.round(hx + n.nx * 24), Math.round(hy + n.ny * 24 * Y_SCALE));
     ctx.stroke();
-
-    // Small tip dot
     ctx.fillStyle = '#ffe066';
     ctx.fillRect(Math.round(hx + n.nx * 24) - 1, Math.round(hy + n.ny * 24 * Y_SCALE) - 1, 3, 3);
 
