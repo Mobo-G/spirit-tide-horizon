@@ -24,6 +24,18 @@ export interface SpriteBounds {
   valid: boolean;
 }
 
+export interface LanternGeometry {
+  sx: number;
+  sy: number;
+  sw: number;
+  sh: number;
+  footOffsetX: number;
+  splitX: number;
+  bulbCenterX: number;
+  hookX: number;
+  hookY: number;
+}
+
 export interface ProcessedSheet {
   def: Phase1AssetSheetDef;
   canvas: HTMLCanvasElement;
@@ -410,6 +422,7 @@ class SpriteProcessorImpl {
   private readonly sheets = new Map<string, ProcessedSheet>();
   private readonly dataUrlCache = new Map<string, string>();
   private readonly readyListeners = new Set<ReadyListener>();
+  private lanternGeometry: LanternGeometry | null = null;
   private ready = false;
   private loadingPromise: Promise<void> | null = null;
   private loadedCount = 0;
@@ -442,6 +455,9 @@ class SpriteProcessorImpl {
           const img = await loadImageWithRetry(def.src, MAX_RETRIES);
           const processed = processLoadedImage(def, img);
           this.sheets.set(def.key, processed);
+          if (def.key === 'props_campfire_lights') {
+            this.lanternGeometry = this.computeLanternGeometry(processed);
+          }
           // Clear any cached fallback data-URLs for this sheet
           for (const k of Array.from(this.dataUrlCache.keys())) {
             if (k.startsWith(`${def.key}:`)) {
@@ -655,6 +671,89 @@ class SpriteProcessorImpl {
       this.dataUrlCache.set(cacheKey, url);
     }
     return url;
+  }
+
+  private computeLanternGeometry(sheet: ProcessedSheet): LanternGeometry | null {
+    const b = sheet.bounds[1 * sheet.def.cols + 0]; // row=1, col=0
+    if (!b || !b.valid) return null;
+
+    const ctx = sheet.canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return null;
+
+    const { sx, sy, sw, sh } = b;
+    const data = ctx.getImageData(sx, sy, sw, sh).data;
+    const isOpaque = (lx: number, ly: number): boolean =>
+      data[(ly * sw + lx) * 4 + 3] >= 128;
+
+    // 1. Find splitX (air gap between vertical pole and hanging bulb)
+    const scanXStart = Math.floor(sw * 0.28);
+    const scanXEnd = Math.floor(sw * 0.65);
+    const scanYStart = Math.floor(sh * 0.45);
+    const scanYEnd = Math.floor(sh * 0.95);
+    let splitX = Math.round(sw * 0.44);
+    let minColOpaque = Infinity;
+    for (let x = scanXStart; x <= scanXEnd; x++) {
+      let count = 0;
+      for (let y = scanYStart; y <= scanYEnd; y++) {
+        if (isOpaque(x, y)) count++;
+      }
+      if (count < minColOpaque) {
+        minColOpaque = count;
+        splitX = x;
+      }
+    }
+
+    // 2. Find bulbCenterX (horizontal midpoint of opaque pixels in x >= splitX, y >= 0.45*sh)
+    let bMinX = sw;
+    let bMaxX = -1;
+    for (let y = scanYStart; y < sh; y++) {
+      for (let x = splitX; x < sw; x++) {
+        if (isOpaque(x, y)) {
+          if (x < bMinX) bMinX = x;
+          if (x > bMaxX) bMaxX = x;
+        }
+      }
+    }
+    const bulbCenterX =
+      bMaxX >= bMinX ? Math.round((bMinX + bMaxX) * 0.5) : Math.round((splitX + sw) * 0.5);
+
+    // 3. Find hookY & hookX (ignoring diagonal wooden brace by restricting x around bulbCenterX)
+    const hx0 = Math.max(splitX, bulbCenterX - 6);
+    const hx1 = Math.min(sw - 1, bulbCenterX + 6);
+    const hy0 = Math.floor(sh * 0.15);
+    const hy1 = Math.floor(sh * 0.55);
+    let hookY = Math.round(sh * 0.34);
+    let minRowWidth = Infinity;
+    for (let y = hy0; y <= hy1; y++) {
+      let count = 0;
+      for (let x = hx0; x <= hx1; x++) {
+        if (isOpaque(x, y)) count++;
+      }
+      if (count > 0 && count < minRowWidth) {
+        minRowWidth = count;
+        hookY = y;
+      }
+    }
+
+    return {
+      sx,
+      sy,
+      sw,
+      sh,
+      footOffsetX: b.footCenterX,
+      splitX,
+      bulbCenterX,
+      hookX: bulbCenterX,
+      hookY,
+    };
+  }
+
+  public getLanternGeometry(): LanternGeometry | null {
+    if (this.lanternGeometry) return this.lanternGeometry;
+    const sheet = this.sheets.get('props_campfire_lights');
+    if (!sheet || sheet.isFallback) return null;
+    this.lanternGeometry = this.computeLanternGeometry(sheet);
+    return this.lanternGeometry;
   }
 }
 

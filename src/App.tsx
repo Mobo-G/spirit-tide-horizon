@@ -14,7 +14,7 @@ import { PlatformBridge, type PlatformName } from './platform/PlatformBridge';
 import { MobileDebugHud, type WarpTarget } from './ui/MobileDebugHud';
 import { TouchControlsOverlay } from './ui/TouchControlsOverlay';
 
-const VIRTUAL_H = 232;
+const VIRTUAL_H = 288;
 const HERO_SPEED = 135;
 const HERO_RADIUS = 8;
 
@@ -43,7 +43,7 @@ const INITIAL_TOUCH_VISUAL: TouchVisualState = {
 
 function computeVirtualWidth(width: number, height: number): number {
   const safeH = Math.max(1, height);
-  return Math.max(384, Math.min(520, Math.round(VIRTUAL_H * (width / safeH))));
+  return Math.max(480, Math.min(640, Math.round(VIRTUAL_H * (width / safeH))));
 }
 
 export const App: React.FC = () => {
@@ -53,7 +53,7 @@ export const App: React.FC = () => {
   const worldRef = useRef<SdfWorld | null>(null);
   const inputRef = useRef<InputManager | null>(null);
   const rendererRef = useRef<Renderer | null>(null);
-  const virtualWRef = useRef<number>(412);
+  const virtualWRef = useRef<number>(512);
   const showHitboxesRef = useRef<boolean>(false);
   const offsetsRef = useRef<PaperDollOffsets>({ ...DEFAULT_OFFSETS });
   const timeRef = useRef<number>(0);
@@ -90,7 +90,7 @@ export const App: React.FC = () => {
   const [paperDollOffsets, setPaperDollOffsets] = useState<PaperDollOffsets>({
     ...DEFAULT_OFFSETS,
   });
-  const [virtualSizeText, setVirtualSizeText] = useState('412x232');
+  const [virtualSizeText, setVirtualSizeText] = useState('512x288');
   const [heroPosText, setHeroPosText] = useState(`${HERO_SPAWN.x}, ${HERO_SPAWN.y} (S)`);
   const [lastTouchText, setLastTouchText] = useState<string>('');
   const [touchVisual, setTouchVisual] = useState<TouchVisualState>(INITIAL_TOUCH_VISUAL);
@@ -358,7 +358,7 @@ export const App: React.FC = () => {
       <canvas
         ref={canvasRef}
         className="pixel-canvas"
-        width={412}
+        width={512}
         height={VIRTUAL_H}
         aria-label="Spirit-Tide Horizon game viewport"
       />

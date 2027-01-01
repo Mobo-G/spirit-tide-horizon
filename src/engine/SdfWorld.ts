@@ -2,11 +2,68 @@ import { DEFAULT_BIOME, type Phase1BiomeDef } from '../data/biomes';
 import { SpriteProcessor } from './SpriteProcessor';
 
 export const Y_SCALE = 0.78;
-export const TILE_SIZE = 64;
 export const BAKE_WIDTH = 1792;
 export const BAKE_HEIGHT = 1248;
-export const BAKE_HALF_W = BAKE_WIDTH / 2; // 896
-export const BAKE_HALF_H = BAKE_HEIGHT / 2; // 624
+export const LAND_ORIGIN_X = -896;
+export const LAND_ORIGIN_Y = -624;
+
+// Expanded inclusive 4px SDF grid: x in [-1120..1120], y_proj in [-864..864]
+const SDF_ORIGIN_X = -1120;
+const SDF_ORIGIN_Y = -864;
+const SDF_STEP = 4;
+const SDF_INV_STEP = 0.25;
+const SDF_GRID_W = 561; // (2240 / 4) + 1
+const SDF_GRID_H = 433; // (1728 / 4) + 1
+
+// 1024-entry sine lookup table
+const SIN_LUT = new Float32Array(1024);
+for (let i = 0; i < 1024; i++) {
+  SIN_LUT[i] = Math.sin((i / 1024) * Math.PI * 2);
+}
+const sinFast = (rad: number): number =>
+  SIN_LUT[Math.floor(rad * 162.974661726) & 1023];
+
+// 16-entry normalized 4x4 Bayer threshold table
+const RAW_BAYER4 = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+const BAYER4 = new Float32Array(16);
+for (let i = 0; i < 16; i++) {
+  BAYER4[i] = ((RAW_BAYER4[i] + 0.5) / 16 - 0.5) * 0.014;
+}
+
+// Endian-safe Uint32 RGBA pixel packer
+const IS_LITTLE_ENDIAN =
+  new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 4;
+
+function packColor(r: number, g: number, b: number, a = 255): number {
+  if (IS_LITTLE_ENDIAN) {
+    return ((a << 24) | (b << 16) | (g << 8) | r) >>> 0;
+  }
+  return ((r << 24) | (g << 16) | (b << 8) | a) >>> 0;
+}
+
+function packHex(hex: number, a = 255): number {
+  return packColor((hex >> 16) & 0xff, (hex >> 8) & 0xff, hex & 0xff, a);
+}
+
+// Ocean palette colors (packed once at module load)
+const COL_DEEP_OCEAN = packHex(0x10416e);
+const COL_MID_COBALT = packHex(0x165e8c);
+const COL_REEF_CYAN = packHex(0x1e82ab);
+const COL_SHALLOW_TURQ = packHex(0x2da5c2);
+const COL_CRYSTAL_SHALLOW = packHex(0x4cc8d8);
+
+const COL_FOAM_WHITE = packHex(0xf2feff);
+const COL_FOAM_LACE = packHex(0xb6f0ff);
+const COL_WAVE_CREST = packHex(0xe8fcff);
+const COL_WAVE_TRAIL = packHex(0x8de4f5);
+const COL_WAVE_TROUGH = packHex(0x1c7c9e);
+
+const COL_WHITECAP = packHex(0xddf8ff);
+const COL_RIDGE_DEEP = packHex(0x2b7db5);
+const COL_RIDGE_MID = packHex(0x42a0ca);
+const COL_RIDGE_REEF = packHex(0x76d1e6);
+const COL_TROUGH_DEEP = packHex(0x0c345c);
+const COL_TROUGH_MID = packHex(0x114b73);
 
 export const HUB_CENTER = { x: -120, y: 220, radius: 160, plazaRadius: 88 } as const;
 export const HERO_SPAWN = { x: -120, y: 266 } as const;
@@ -16,7 +73,7 @@ export const BOSS_CLEARING = {
   radius: DEFAULT_BIOME.bossArenaRadius,
 } as const;
 
-export const SHALLOW_WADE_MAX_D = 0.082;
+export const SHALLOW_WADE_MAX_D = 0.055;
 
 export interface DockRect {
   minX: number;
@@ -46,57 +103,17 @@ export interface WorldProp {
   drawWidth?: number;
 }
 
-interface ShorePoint {
-  angle: number;
-  wx: number;
-  wy: number;
-  nx: number;
-  ny: number;
-  waveOffset: number;
-  skipped: boolean;
-}
-
-interface DockPilingPoint {
-  wx: number;
-  wy: number;
-  py: number;
-  phase: number;
-}
-
-interface OceanFoamPuff {
-  wx: number;
-  wy: number;
-  flipX: boolean;
-  phase: number;
-}
-
-interface OceanWhitecap {
-  baseX: number;
-  baseY: number;
-  phase: number;
-  speed: number;
-  driftX: number;
-}
-
-interface OceanCaustic {
-  wx: number;
-  wy: number;
-  phase: number;
-  driftAmp: number;
-}
-
-interface OceanSparkle {
+export interface DockPilingPoint {
   wx: number;
   wy: number;
   phase: number;
 }
 
-const BAYER_4X4 = [
-  [0, 8, 2, 10],
-  [12, 4, 14, 6],
-  [3, 11, 1, 9],
-  [15, 7, 13, 5],
-];
+export interface OceanSparkle {
+  wx: number;
+  wy: number;
+  phase: number;
+}
 
 function posMod(n: number, m: number): number {
   return ((n % m) + m) % m;
@@ -136,8 +153,7 @@ function cropPatch(
   sy: number,
   sw: number,
   sh: number,
-  fallbackRgb: [number, number, number],
-  transform?: (r: number, g: number, b: number) => [number, number, number]
+  fallbackRgb: [number, number, number]
 ): TexturePatch {
   const data = new Uint8ClampedArray(sw * sh * 4);
   if (!src) {
@@ -156,15 +172,9 @@ function cropPatch(
       const srcX = Math.min(src.width - 1, sx + x);
       const si = (srcY * src.width + srcX) * 4;
       const di = (y * sw + x) * 4;
-      let r = src.data[si];
-      let g = src.data[si + 1];
-      let b = src.data[si + 2];
-      if (transform) {
-        [r, g, b] = transform(r, g, b);
-      }
-      data[di] = r;
-      data[di + 1] = g;
-      data[di + 2] = b;
+      data[di] = src.data[si];
+      data[di + 1] = src.data[si + 1];
+      data[di + 2] = src.data[si + 2];
       data[di + 3] = 255;
     }
   }
@@ -177,16 +187,23 @@ export class SdfWorld {
   public readonly dockRect: DockRect;
   public readonly props: WorldProp[] = [];
   public readonly solidProps: WorldProp[] = [];
+  public readonly dockPilings: DockPilingPoint[] = [];
+  public readonly sparkles: OceanSparkle[] = [];
 
-  private readonly bakedCanvas: HTMLCanvasElement;
-  private readonly bakedCtx: CanvasRenderingContext2D | null;
-  private readonly deepOceanTile: HTMLCanvasElement;
-  private readonly shoreContour: ShorePoint[] = [];
-  private readonly dockPilings: DockPilingPoint[] = [];
-  private readonly foamPuffs: OceanFoamPuff[] = [];
-  private readonly whitecaps: OceanWhitecap[] = [];
-  private readonly caustics: OceanCaustic[] = [];
-  private readonly sparkles: OceanSparkle[] = [];
+  public readonly landOriginX = LAND_ORIGIN_X;
+  public readonly landOriginY = LAND_ORIGIN_Y;
+  public readonly landCanvas: HTMLCanvasElement;
+  private readonly landCtx: CanvasRenderingContext2D | null;
+
+  private readonly sdfGrid: Float32Array;
+  private oceanCanvas: HTMLCanvasElement;
+  private oceanCtx: CanvasRenderingContext2D | null;
+  private oceanImgData: ImageData | null = null;
+  private oceanPixels: Uint32Array | null = null;
+  private oceanW = 0;
+  private oceanH = 0;
+
+  private dockPlankCanvas: HTMLCanvasElement;
   private bakedFromReadySprites = false;
   private unsubscribeReady: (() => void) | null = null;
 
@@ -202,23 +219,32 @@ export class SdfWorld {
       maxY: Math.round(this.shoreYAtDock + 92),
     };
 
-    this.bakedCanvas = document.createElement('canvas');
-    this.bakedCanvas.width = BAKE_WIDTH;
-    this.bakedCanvas.height = BAKE_HEIGHT;
-    this.bakedCtx = this.bakedCanvas.getContext('2d');
+    // Precompute inclusive 561 x 433 SDF lookup grid once at boot
+    this.sdfGrid = new Float32Array(SDF_GRID_W * SDF_GRID_H);
+    this.buildSdfGrid();
 
-    this.deepOceanTile = document.createElement('canvas');
-    this.deepOceanTile.width = 128;
-    this.deepOceanTile.height = 128;
+    this.landCanvas = document.createElement('canvas');
+    this.landCanvas.width = BAKE_WIDTH;
+    this.landCanvas.height = BAKE_HEIGHT;
+    this.landCtx = this.landCanvas.getContext('2d');
+
+    this.oceanCanvas = document.createElement('canvas');
+    this.oceanCtx = this.oceanCanvas.getContext('2d');
+
+    this.dockPlankCanvas = document.createElement('canvas');
+    this.dockPlankCanvas.width = 60;
+    this.dockPlankCanvas.height = 54;
 
     this.populateProps();
-    this.buildShoreContour();
     this.buildDockPilingPoints();
-    this.buildOceanAnimations();
-    this.bakeIsland();
+    this.buildSparkles();
+    this.bakeLandOnly();
+    this.refreshDockPlanks();
+    this.ensureOceanBuffer(512, 288);
 
     this.unsubscribeReady = SpriteProcessor.onReady(() => {
-      this.bakeIsland();
+      this.bakeLandOnly();
+      this.refreshDockPlanks();
     });
   }
 
@@ -229,6 +255,21 @@ export class SdfWorld {
 
   public isBakedWithRealSprites(): boolean {
     return this.bakedFromReadySprites;
+  }
+
+  public getDockPlankCanvas(): HTMLCanvasElement {
+    return this.dockPlankCanvas;
+  }
+
+  private buildSdfGrid(): void {
+    let idx = 0;
+    for (let gy = 0; gy < SDF_GRID_H; gy++) {
+      const wy = (SDF_ORIGIN_Y + gy * SDF_STEP) / Y_SCALE;
+      for (let gx = 0; gx < SDF_GRID_W; gx++) {
+        const wx = SDF_ORIGIN_X + gx * SDF_STEP;
+        this.sdfGrid[idx++] = this.sampleSdf(wx, wy);
+      }
+    }
   }
 
   private findShoreYAtX(x: number): number {
@@ -263,6 +304,18 @@ export class SdfWorld {
     return baseDist - (1 + mod);
   }
 
+  /**
+   * Computes the live synced coastal tide offset at world (wx, wy).
+   */
+  public sampleTideAt(wx: number, wy: number, simTime: number): number {
+    const wyProj = wy * Y_SCALE;
+    const warp =
+      0.12 * sinFast(wx * 0.028 - wyProj * 0.022) +
+      0.06 * sinFast(wx * 0.055 + wyProj * 0.041);
+    const waveCycle = simTime * 0.36 + warp;
+    return 0.014 * sinFast(waveCycle * 6.2831853);
+  }
+
   public sampleNormal(x: number, y: number): { nx: number; ny: number } {
     const eps = 2.0;
     const gx = this.sampleSdf(x + eps, y) - this.sampleSdf(x - eps, y);
@@ -277,7 +330,8 @@ export class SdfWorld {
   }
 
   /**
-   * Swept collision with walkable southern harbor dock override and shallow-water wading.
+   * Swept collision with knee-deep shoreline limit (D <= 0.055) while strictly
+   * preserving the walkable dockRect override all the way to the pier head.
    */
   public moveWithCollision(
     x: number,
@@ -304,29 +358,15 @@ export class SdfWorld {
       const d = this.sampleSdf(cx, cy);
 
       if (onDock) {
-        // Gentle rail bounds past shoreline so hero walks cleanly to the pier head
         if (d > SHALLOW_WADE_MAX_D * 0.5) {
-          if (cx < this.dockRect.minX + entityRadius) {
-            cx = this.dockRect.minX + entityRadius;
-          }
-          if (cx > this.dockRect.maxX - entityRadius) {
-            cx = this.dockRect.maxX - entityRadius;
-          }
-          if (cy > this.dockRect.maxY - entityRadius) {
-            cy = this.dockRect.maxY - entityRadius;
-          }
+          if (cx < this.dockRect.minX + entityRadius) cx = this.dockRect.minX + entityRadius;
+          if (cx > this.dockRect.maxX - entityRadius) cx = this.dockRect.maxX - entityRadius;
+          if (cy > this.dockRect.maxY - entityRadius) cy = this.dockRect.maxY - entityRadius;
         }
       } else if (wasOnDock && d > SHALLOW_WADE_MAX_D) {
-        // Keep player inside dock bounds at the deep pier head
-        if (cx < this.dockRect.minX + entityRadius) {
-          cx = this.dockRect.minX + entityRadius;
-        }
-        if (cx > this.dockRect.maxX - entityRadius) {
-          cx = this.dockRect.maxX - entityRadius;
-        }
-        if (cy > this.dockRect.maxY - entityRadius) {
-          cy = this.dockRect.maxY - entityRadius;
-        }
+        if (cx < this.dockRect.minX + entityRadius) cx = this.dockRect.minX + entityRadius;
+        if (cx > this.dockRect.maxX - entityRadius) cx = this.dockRect.maxX - entityRadius;
+        if (cy > this.dockRect.maxY - entityRadius) cy = this.dockRect.maxY - entityRadius;
       } else if (d > SHALLOW_WADE_MAX_D) {
         const n = this.sampleNormal(cx, cy);
         const dot = sx * n.nx + sy * n.ny;
@@ -340,7 +380,10 @@ export class SdfWorld {
         const dAfter = this.sampleSdf(cx, cy);
         if (dAfter > SHALLOW_WADE_MAX_D && !this.isInsideDockRect(cx, cy)) {
           const n2 = this.sampleNormal(cx, cy);
-          const push = Math.min(24, (dAfter - SHALLOW_WADE_MAX_D) * this.biome.radius.ry * 1.15 + 1);
+          const push = Math.min(
+            24,
+            (dAfter - SHALLOW_WADE_MAX_D) * this.biome.radius.ry * 1.15 + 1
+          );
           cx -= n2.nx * push;
           cy -= n2.ny * push;
         }
@@ -377,19 +420,12 @@ export class SdfWorld {
     return { x: px, y: py };
   }
 
-  /**
-   * Curved south path center X connecting Hub Plaza (-120, 220) to Dock entrance (-120, dockRect.minY).
-   */
   private getSouthPathCenterX(wy: number): number {
     const endY = Math.max(HUB_CENTER.y + 10, this.dockRect.minY + 4);
     const t = Math.max(0, Math.min(1, (wy - HUB_CENTER.y) / (endY - HUB_CENTER.y)));
     return HUB_CENTER.x + Math.sin(t * Math.PI * 1.25) * 18 * Math.sin(t * Math.PI);
   }
 
-  /**
-   * Organic circular Hub Cobblestone Plaza perimeter: r = 88 + 5*sin(3*a) + 3*cos(5*a)
-   * merged smoothly with a gently curved 40px-wide stone path south to the dock.
-   */
   private samplePlazaOrPathDist(wx: number, wy: number): number {
     const dx = wx - HUB_CENTER.x;
     const dy = wy - HUB_CENTER.y;
@@ -428,7 +464,7 @@ export class SdfWorld {
     this.props.push(campfire);
     this.solidProps.push(campfire);
 
-    // 2. 4 Paper Lantern Posts around cobblestone plaza (46 vpx tall, flipX on east side)
+    // 2. 4 Paper Lantern Posts (Col 0 Row 1 ONLY, hook-pivoted calm sway in Renderer)
     const lanternAngles = [
       Math.PI * 0.25, // SE (east -> flipX: true)
       Math.PI * 0.75, // SW (west -> flipX: false)
@@ -436,7 +472,6 @@ export class SdfWorld {
       Math.PI * 1.75, // NE (east -> flipX: true)
     ];
     const lanternPhases = [0.0, 1.7, 3.3, 4.8];
-    const lanternPendulum = [0, 1, 2, 3, 2, 1];
     const lanterns: WorldProp[] = [];
 
     lanternAngles.forEach((angle, idx) => {
@@ -452,9 +487,8 @@ export class SdfWorld {
         sheetKey: 'props_campfire_lights',
         row: 1,
         col: 0,
-        animated: true,
-        animFps: 4.5,
-        animCols: lanternPendulum,
+        animated: false,
+        animFps: 0,
         phase: lanternPhases[idx],
         flipX: x > HUB_CENTER.x,
         drawHeight: 46,
@@ -483,13 +517,12 @@ export class SdfWorld {
     this.props.push(obelisk);
     this.solidProps.push(obelisk);
 
-    // 4. ~28 root-locked Oak trees (Col 0 Row 0 ONLY, 86-92 vpx tall, solid trunk r = 10)
+    // 4. ~28 root-locked Oak trees (Col 0 Row 0 ONLY, 82-88 vpx tall, solid trunk r = 10)
     const rng = createMulberry32(0x51a72027);
     const trees: WorldProp[] = [];
     let attempts = 0;
-    const targetTrees = 28;
 
-    while (trees.length < targetTrees && attempts < 1800) {
+    while (trees.length < 28 && attempts < 1800) {
       attempts++;
       const x = (rng() * 2 - 1) * (this.biome.radius.rx * 0.9);
       const y = (rng() * 2 - 1) * (this.biome.radius.ry * 0.88);
@@ -522,14 +555,14 @@ export class SdfWorld {
         animFps: 0,
         phase: rng() * Math.PI * 2,
         speedMult: 0.9 + rng() * 0.25,
-        drawHeight: 86 + Math.round(rng() * 6), // 86-92 vpx
+        drawHeight: 82 + Math.round(rng() * 6), // 82-88 vpx
       };
       this.props.push(tree);
       this.solidProps.push(tree);
       trees.push(tree);
     }
 
-    // 5. Clustered set-dressing foliage (~70% grouped around oak roots, lanterns, plaza rim)
+    // 5. Clustered set-dressing foliage
     const addInlandFoliage = (x: number, y: number, idIdx: number, row: number) => {
       this.props.push({
         id: `foliage_meadow_${idIdx}`,
@@ -549,19 +582,16 @@ export class SdfWorld {
 
     let inlandIdx = 0;
 
-    // 5a. Grass tufts & wildflowers overlapping the organic cobblestone plaza rim (skip south path opening)
     for (let i = 0; i < 16; i++) {
       const a = (i / 16) * Math.PI * 2 + (rng() - 0.5) * 0.14;
       const organicR = HUB_CENTER.plazaRadius + 5 * Math.sin(3 * a) + 3 * Math.cos(5 * a);
       const px = HUB_CENTER.x + Math.cos(a) * (organicR + (rng() - 0.4) * 6);
       const py = HUB_CENTER.y + Math.sin(a) * (organicR + (rng() - 0.4) * 6);
-      // Leave the south path lane clean
       if (py > HUB_CENTER.y + 40 && Math.abs(px - this.getSouthPathCenterX(py)) < 30) continue;
       if (this.sampleSdf(px, py) >= -0.15) continue;
       addInlandFoliage(px, py, inlandIdx++, rng() > 0.45 ? 0 : 1);
     }
 
-    // 5b. Clusters tucked around oak tree roots
     for (let i = 0; i < trees.length; i++) {
       const tree = trees[i];
       const count = 1 + (i % 2 === 0 ? 1 : 0);
@@ -575,29 +605,23 @@ export class SdfWorld {
       }
     }
 
-    // 5c. Small tufts near lantern post bases
     for (const lantern of lanterns) {
-      const fx = lantern.x + (lantern.flipX ? 8 : -8);
-      const fy = lantern.y + 4;
-      addInlandFoliage(fx, fy, inlandIdx++, 0);
+      addInlandFoliage(lantern.x + (lantern.flipX ? 8 : -8), lantern.y + 4, inlandIdx++, 0);
     }
 
-    // 5d. Scattered meadow accents (~30% open meadow, keeping walking paths clean)
     let scattered = 0;
     attempts = 0;
     while (scattered < 18 && attempts < 1000) {
       attempts++;
       const x = (rng() * 2 - 1) * (this.biome.radius.rx * 0.86);
       const y = (rng() * 2 - 1) * (this.biome.radius.ry * 0.86);
-      const d = this.sampleSdf(x, y);
-      if (d >= -0.18) continue;
+      if (this.sampleSdf(x, y) >= -0.18) continue;
       if (this.samplePlazaOrPathDist(x, y) < 28) continue;
       if (this.isInsideDockRect(x, y, 28)) continue;
       addInlandFoliage(x, y, inlandIdx++, Math.floor(rng() * 3));
       scattered++;
     }
 
-    // 5e. Beach sand ONLY Row 3 (seashells, starfish, pebbles, driftwood) strictly in -0.10 < D < -0.015
     let beachCount = 0;
     attempts = 0;
     while (beachCount < 24 && attempts < 2000) {
@@ -633,50 +657,6 @@ export class SdfWorld {
     }
   }
 
-  /**
-   * Pre-computes 140 evenly spaced shoreline points where sampleSdf ~= 0 (skipping dockRect).
-   */
-  private buildShoreContour(): void {
-    this.shoreContour.length = 0;
-    const count = 140;
-    const cx = this.biome.center.x;
-    const cy = this.biome.center.y;
-    const rx = this.biome.radius.rx;
-    const ry = this.biome.radius.ry;
-
-    for (let i = 0; i < count; i++) {
-      const angle = (i / count) * Math.PI * 2;
-      const cosA = Math.cos(angle);
-      const sinA = Math.sin(angle);
-
-      let lo = 0.80;
-      let hi = 1.25;
-      for (let iter = 0; iter < 14; iter++) {
-        const mid = (lo + hi) * 0.5;
-        if (this.sampleSdf(cx + cosA * rx * mid, cy + sinA * ry * mid) < 0) lo = mid;
-        else hi = mid;
-      }
-      const s = (lo + hi) * 0.5;
-      const wx = cx + cosA * rx * s;
-      const wy = cy + sinA * ry * s;
-      const n = this.sampleNormal(wx, wy);
-
-      this.shoreContour.push({
-        angle,
-        wx,
-        wy,
-        nx: n.nx,
-        ny: n.ny,
-        waveOffset: Math.sin(angle * 2.0) * 0.12 + Math.cos(angle * 5.0) * 0.06,
-        skipped: this.isInsideDockRect(wx, wy, 4),
-      });
-    }
-  }
-
-  /**
-   * Places the 6 wooden support pilings in pairs strictly in water at
-   * shoreYAtDock + 18, + 54, and + 88.
-   */
   private buildDockPilingPoints(): void {
     this.dockPilings.length = 0;
     const ys = [
@@ -687,85 +667,23 @@ export class SdfWorld {
     let idx = 0;
     for (const wy of ys) {
       for (const wx of [this.dockRect.minX + 5, this.dockRect.maxX - 5]) {
-        this.dockPilings.push({
-          wx,
-          wy,
-          py: Math.round(wy * Y_SCALE),
-          phase: idx * 0.65,
-        });
+        this.dockPilings.push({ wx, wy, phase: idx * 0.65 });
         idx++;
       }
     }
   }
 
   /**
-   * Seeds all sprite-animated ocean layers:
-   * - ~12 spaced breaking sea-foam puffs (Row 3, Cols 0-2)
-   * - ~10 drifting open-ocean whitecaps (Row 0, Cols 0-3, D > 0.10, >= 140px apart)
-   * - ~18 shallow water caustics (Row 1, Cols 0-3, 0.025 < D < 0.13)
-   * - ~14 twinkling sun sparkles (Row 2, Cols 0-3, reef/mid water)
+   * Keep ~8 small twinkling sparkles strictly in water 0.035 < D < 0.18 (per coastal band).
    */
-  private buildOceanAnimations(): void {
-    const rng = createMulberry32(0x0c3a4f09);
-
-    // 1. ~12 spaced breaking sea-foam puffs around south/SE/SW/east/west beaches
-    this.foamPuffs.length = 0;
-    const puffIndices = [0, 12, 24, 38, 52, 66, 80, 94, 108, 122, 131, 45];
-    for (let i = 0; i < puffIndices.length; i++) {
-      const seg = this.shoreContour[puffIndices[i] % this.shoreContour.length];
-      if (!seg || seg.skipped) continue;
-      // Only south/SE/SW/east/west (skip very steep north back face)
-      if (seg.ny < -0.78) continue;
-      this.foamPuffs.push({
-        wx: seg.wx + seg.nx * 5,
-        wy: seg.wy + seg.ny * 5,
-        flipX: seg.nx < -0.25,
-        phase: rng() * 3.0,
-      });
-    }
-
-    // 2. ~10 open-ocean rolling whitecaps (D > 0.10, spaced >= 140 px apart)
-    this.whitecaps.length = 0;
+  private buildSparkles(): void {
+    this.sparkles.length = 0;
+    const rng = createMulberry32(0x5a2f1e07);
     let attempts = 0;
-    while (this.whitecaps.length < 10 && attempts < 1000) {
+    while (this.sparkles.length < 18 && attempts < 1000) {
       attempts++;
-      const angle = rng() * Math.PI * 2;
-      const distExtra = 0.115 + rng() * 0.28;
-      let mod = 0;
-      for (const h of this.biome.harmonics) {
-        mod += Math.sin(angle * h.freq + h.phase) * h.amp;
-      }
-      const s = 1 + mod + distExtra;
-      const wx = Math.cos(angle) * this.biome.radius.rx * s;
-      const wy = Math.sin(angle) * this.biome.radius.ry * s;
-      if (this.sampleSdf(wx, wy) <= 0.10) continue;
-      if (this.isInsideDockRect(wx, wy, 36)) continue;
-
-      let tooClose = false;
-      for (const existing of this.whitecaps) {
-        if (Math.hypot(wx - existing.baseX, wy - existing.baseY) < 140) {
-          tooClose = true;
-          break;
-        }
-      }
-      if (tooClose) continue;
-
-      this.whitecaps.push({
-        baseX: wx,
-        baseY: wy,
-        phase: rng() * 10,
-        speed: 0.28 + rng() * 0.16,
-        driftX: 12 + rng() * 14,
-      });
-    }
-
-    // 3. ~18 shallow water caustic webs (0.025 < D < 0.13)
-    this.caustics.length = 0;
-    attempts = 0;
-    while (this.caustics.length < 18 && attempts < 1000) {
-      attempts++;
-      const angle = (this.caustics.length / 18) * Math.PI * 2 + (rng() - 0.5) * 0.18;
-      const dTarget = 0.032 + rng() * 0.092;
+      const angle = (this.sparkles.length / 18) * Math.PI * 2 + (rng() - 0.5) * 0.2;
+      const dTarget = 0.045 + rng() * 0.125;
       let mod = 0;
       for (const h of this.biome.harmonics) {
         mod += Math.sin(angle * h.freq + h.phase) * h.amp;
@@ -774,70 +692,37 @@ export class SdfWorld {
       const wx = Math.cos(angle) * this.biome.radius.rx * s;
       const wy = Math.sin(angle) * this.biome.radius.ry * s;
       const d = this.sampleSdf(wx, wy);
-      if (d <= 0.025 || d >= 0.13) continue;
-      if (this.isInsideDockRect(wx, wy, 12)) continue;
-
-      this.caustics.push({
-        wx,
-        wy,
-        phase: rng() * Math.PI * 2,
-        driftAmp: 3 + rng() * 3,
-      });
-    }
-
-    // 4. ~14 twinkling sun sparkle clusters across reef/mid water
-    this.sparkles.length = 0;
-    attempts = 0;
-    while (this.sparkles.length < 14 && attempts < 1000) {
-      attempts++;
-      const angle = (this.sparkles.length / 14) * Math.PI * 2 + (rng() - 0.5) * 0.24;
-      const dTarget = 0.055 + rng() * 0.15;
-      let mod = 0;
-      for (const h of this.biome.harmonics) {
-        mod += Math.sin(angle * h.freq + h.phase) * h.amp;
-      }
-      const s = 1 + mod + dTarget;
-      const wx = Math.cos(angle) * this.biome.radius.rx * s;
-      const wy = Math.sin(angle) * this.biome.radius.ry * s;
-      if (this.sampleSdf(wx, wy) <= 0.045) continue;
-      if (this.isInsideDockRect(wx, wy, 16)) continue;
-
-      this.sparkles.push({
-        wx,
-        wy,
-        phase: rng() * 6.28,
-      });
+      if (d <= 0.035 || d >= 0.18) continue;
+      if (this.isInsideDockRect(wx, wy, 14)) continue;
+      this.sparkles.push({ wx, wy, phase: rng() * 6.28 });
     }
   }
 
-  private buildSeamlessDeepOceanTile(deepPatch: TexturePatch): void {
-    const ctx = this.deepOceanTile.getContext('2d');
-    if (!ctx) return;
-    const out = ctx.createImageData(128, 128);
-    for (let y = 0; y < 128; y++) {
-      const sy = mirrorCoord(y, deepPatch.h);
-      for (let x = 0; x < 128; x++) {
-        const sx = mirrorCoord(x, deepPatch.w);
-        const si = (sy * deepPatch.w + sx) * 4;
-        const di = (y * 128 + x) * 4;
-        out.data[di] = deepPatch.data[si];
-        out.data[di + 1] = deepPatch.data[si + 1];
-        out.data[di + 2] = deepPatch.data[si + 2];
-        out.data[di + 3] = 255;
-      }
-    }
-    ctx.putImageData(out, 0, 0);
-  }
-
-  public bakeIsland(): void {
-    const ctx = this.bakedCtx;
-    if (!ctx) return;
-
-    const oceanSheet = SpriteProcessor.getSheet('ocean_water_tiles');
-    const islandSheet = SpriteProcessor.getSheet('tiles_island1_sunmeadow');
-    this.bakedFromReadySprites = Boolean(
-      oceanSheet && !oceanSheet.isFallback && islandSheet && !islandSheet.isFallback
+  private refreshDockPlanks(): void {
+    const plankData = cropPatch(
+      SpriteProcessor.getCellImageData('tiles_island1_sunmeadow', 1, 3),
+      2,
+      4,
+      60,
+      54,
+      [176, 128, 76]
     );
+    const pctx = this.dockPlankCanvas.getContext('2d');
+    if (pctx) {
+      pctx.putImageData(new ImageData(plankData.data, plankData.w, plankData.h), 0, 0);
+    }
+  }
+
+  /**
+   * Static Land-Only Bake: bakes ONLY land + beach + wet sand (D <= 0.032) onto landCanvas.
+   * Zero ocean water bands and zero wooden harbor dock baked here.
+   */
+  public bakeLandOnly(): void {
+    const ctx = this.landCtx;
+    if (!ctx) return;
+
+    const islandSheet = SpriteProcessor.getSheet('tiles_island1_sunmeadow');
+    this.bakedFromReadySprites = Boolean(islandSheet && !islandSheet.isFallback);
 
     const grass = cropPatch(
       SpriteProcessor.getCellImageData('tiles_island1_sunmeadow', 0, 0),
@@ -863,50 +748,6 @@ export class SdfWorld {
       64,
       [238, 202, 128]
     );
-    const deepWater = cropPatch(
-      SpriteProcessor.getCellImageData('ocean_water_tiles', 0, 0),
-      0,
-      0,
-      64,
-      64,
-      [22, 48, 82]
-    );
-    const midWater = cropPatch(
-      SpriteProcessor.getCellImageData('ocean_water_tiles', 0, 1),
-      0,
-      0,
-      64,
-      64,
-      [32, 92, 148]
-    );
-    const reefWater = cropPatch(
-      SpriteProcessor.getCellImageData('ocean_water_tiles', 0, 2),
-      0,
-      0,
-      64,
-      64,
-      [42, 158, 178]
-    );
-    const shallowWater = cropPatch(
-      SpriteProcessor.getCellImageData('ocean_water_tiles', 0, 3),
-      0,
-      0,
-      64,
-      64,
-      [110, 208, 206],
-      (r, g, b) => {
-        if (r > g * 0.85) {
-          return [
-            Math.round(r * 0.48 + 72 * 0.52),
-            Math.round(g * 0.8 + 206 * 0.2),
-            Math.round(b * 0.72 + 210 * 0.28),
-          ];
-        }
-        return [r, g, b];
-      }
-    );
-
-    this.buildSeamlessDeepOceanTile(deepWater);
 
     ctx.clearRect(0, 0, BAKE_WIDTH, BAKE_HEIGHT);
     const out = ctx.createImageData(BAKE_WIDTH, BAKE_HEIGHT);
@@ -919,33 +760,32 @@ export class SdfWorld {
     };
 
     for (let py = 0; py < BAKE_HEIGHT; py += 2) {
-      const wy = (py - BAKE_HALF_H) / Y_SCALE;
+      const wyProj = LAND_ORIGIN_Y + py;
+      const wy = wyProj / Y_SCALE;
       const iwy = Math.floor(wy);
-      const bayerRow = BAYER_4X4[(py >> 1) & 3];
+      const bayerRow = (py >> 1) & 3;
 
       for (let px = 0; px < BAKE_WIDTH; px += 2) {
-        const wx = px - BAKE_HALF_W;
+        const wx = LAND_ORIGIN_X + px;
         const iwx = Math.floor(wx);
 
         const dRaw = this.sampleSdf(wx, wy);
-        if (dRaw > 0.23) continue;
+        if (dRaw > 0.048) continue;
 
         const microNoise = 0.01 * Math.sin(wx * 0.055) * Math.cos(wy * 0.055);
         const D = dRaw + microNoise;
-        if (D > 0.195) continue;
+        if (D > 0.032) continue;
 
-        const bayer = (bayerRow[(px >> 1) & 3] + 0.5) / 16;
+        const bayer = (RAW_BAYER4[bayerRow * 4 + ((px >> 1) & 3)] + 0.5) / 16;
 
         let r = 0;
         let g = 0;
         let b = 0;
-        let a = 255;
 
         if (D <= -0.14) {
           const pDist = this.samplePlazaOrPathDist(wx, wy);
           if (pDist <= 0) {
             const ci = sampleMirrored(cobble, iwx, iwy);
-            // Soft warm dirt wear along the curved stone path south of the plaza
             const onPath = wy > HUB_CENTER.y + HUB_CENTER.plazaRadius - 8;
             const wear =
               onPath && Math.abs(wx - this.getSouthPathCenterX(wy)) > 11 ? 0.92 : 1.0;
@@ -962,7 +802,6 @@ export class SdfWorld {
             g = Math.round(grass.data[gi + 1] * 0.78 + 10);
             b = Math.round(grass.data[gi + 2] * 0.72);
           } else {
-            // Smooth multi-octave sunlit warm-green & deeper moss-green modulation
             const gi = sampleMirrored(grass, iwx, iwy);
             const macro =
               Math.sin(wx * 0.0085 + wy * 0.0055) * 0.55 +
@@ -1007,7 +846,7 @@ export class SdfWorld {
               b = sand.data[si + 2];
             }
           }
-        } else if (D <= 0.0) {
+        } else {
           const pDist = wy <= this.dockRect.minY + 10 ? this.samplePlazaOrPathDist(wx, wy) : 99;
           if (pDist <= 0) {
             const ci = sampleMirrored(cobble, iwx, iwy);
@@ -1019,56 +858,14 @@ export class SdfWorld {
             g = 160;
             b = 108;
           } else {
+            // Beach & glistening wet sand (extends to D <= 0.032 underneath live tide waves)
             const si = sampleMirrored(sand, iwx, iwy);
-            const wet = D > -0.022 ? 0.84 : 1.0;
+            const wet = D > -0.022 ? 0.80 : 1.0;
             r = Math.round(sand.data[si] * wet);
-            g = Math.round(sand.data[si + 1] * (wet + (wet < 1 ? 0.02 : 0)));
-            b = Math.round(sand.data[si + 2] * (wet + (wet < 1 ? 0.05 : 0)));
-          }
-        } else if (D <= 0.022) {
-          const foamT = D / 0.022;
-          const froth = Math.sin(wx * 0.14 + wy * 0.11) * 0.18 + foamT;
-          if (froth < 0.72) {
-            r = 238;
-            g = 251;
-            b = 255;
-          } else if (froth < bayer + 0.55) {
-            r = 189;
-            g = 238;
-            b = 255;
-          } else {
-            const wi = sampleMirrored(shallowWater, iwx, iwy);
-            r = shallowWater.data[wi];
-            g = shallowWater.data[wi + 1];
-            b = shallowWater.data[wi + 2];
-          }
-        } else if (D <= 0.070) {
-          const t = (D - 0.052) / 0.018;
-          const wi = sampleMirrored(t > 0 && t >= bayer ? reefWater : shallowWater, iwx, iwy);
-          const src = t > 0 && t >= bayer ? reefWater : shallowWater;
-          r = src.data[wi];
-          g = src.data[wi + 1];
-          b = src.data[wi + 2];
-        } else if (D <= 0.130) {
-          const t = (D - 0.110) / 0.020;
-          const wi = sampleMirrored(t > 0 && t >= bayer ? midWater : reefWater, iwx, iwy);
-          const src = t > 0 && t >= bayer ? midWater : reefWater;
-          r = src.data[wi];
-          g = src.data[wi + 1];
-          b = src.data[wi + 2];
-        } else {
-          const t = (D - 0.172) / 0.023;
-          if (t > 0 && t >= bayer) {
-            a = 0;
-          } else {
-            const wi = sampleMirrored(midWater, iwx, iwy);
-            r = midWater.data[wi];
-            g = midWater.data[wi + 1];
-            b = midWater.data[wi + 2];
+            g = Math.round(sand.data[si + 1] * (wet + (wet < 1 ? 0.03 : 0)));
+            b = Math.round(sand.data[si + 2] * (wet + (wet < 1 ? 0.06 : 0)));
           }
         }
-
-        if (a === 0) continue;
 
         for (let dy = 0; dy < 2; dy++) {
           const rowBase = (py + dy) * BAKE_WIDTH;
@@ -1077,270 +874,191 @@ export class SdfWorld {
             buf[di] = r;
             buf[di + 1] = g;
             buf[di + 2] = b;
-            buf[di + 3] = a;
+            buf[di + 3] = 255;
           }
         }
       }
     }
 
     ctx.putImageData(out, 0, 0);
-    this.bakeHarborDock(ctx);
   }
 
-  private bakeHarborDock(ctx: CanvasRenderingContext2D): void {
-    const minX = Math.round(this.dockRect.minX + BAKE_HALF_W);
-    const maxX = Math.round(this.dockRect.maxX + BAKE_HALF_W);
-    const minY = Math.round(this.dockRect.minY * Y_SCALE + BAKE_HALF_H);
-    const maxY = Math.round(this.dockRect.maxY * Y_SCALE + BAKE_HALF_H);
-    const width = maxX - minX;
-    const height = maxY - minY;
-
-    const plankData = cropPatch(
-      SpriteProcessor.getCellImageData('tiles_island1_sunmeadow', 1, 3),
-      2,
-      4,
-      60,
-      54,
-      [176, 128, 76]
-    );
-    const plankCanvas = document.createElement('canvas');
-    plankCanvas.width = plankData.w;
-    plankCanvas.height = plankData.h;
-    const pctx = plankCanvas.getContext('2d');
-    if (pctx) {
-      pctx.putImageData(new ImageData(plankData.data, plankData.w, plankData.h), 0, 0);
+  private ensureOceanBuffer(viewW: number, viewH: number): void {
+    const needW = Math.ceil(viewW / 2) + 2;
+    const needH = Math.ceil(viewH / 2) + 2;
+    if (this.oceanW === needW && this.oceanH === needH && this.oceanImgData && this.oceanPixels) {
+      return;
     }
-
-    // 1. Drop shadow under pier
-    ctx.fillStyle = 'rgba(7, 24, 42, 0.36)';
-    ctx.fillRect(minX + 3, minY + 6, width, height + 10);
-
-    // 2. 6 vertical wooden support pilings strictly in water at shoreYAtDock + 18, + 54, + 88
-    for (const piling of this.dockPilings) {
-      const px = Math.round(piling.wx - 3 + BAKE_HALF_W);
-      const py = Math.round(piling.py + BAKE_HALF_H);
-      ctx.fillStyle = '#5c381f';
-      ctx.fillRect(px, py - 14, 6, 18);
-      ctx.fillStyle = '#8b5934';
-      ctx.fillRect(px + 1, py - 14, 2, 17);
-      ctx.fillStyle = '#3b2313';
-      ctx.fillRect(px + 4, py - 14, 2, 18);
-    }
-
-    // 3. Vertical plank deck fill
-    ctx.imageSmoothingEnabled = false;
-    const tileH = 54;
-    for (let y = minY; y < maxY; y += tileH) {
-      const h = Math.min(tileH, maxY - y);
-      ctx.drawImage(plankCanvas, 0, 0, plankCanvas.width, h, minX, y, width, h);
-    }
-
-    ctx.fillStyle = 'rgba(58, 34, 18, 0.32)';
-    for (let y = minY + 10; y < maxY; y += 10) {
-      ctx.fillRect(minX + 2, y, width - 4, 1);
-    }
-
-    // 4. Crisp side rails & pier-head beam trim
-    ctx.fillStyle = '#472a16';
-    ctx.fillRect(minX, minY, 4, height);
-    ctx.fillRect(maxX - 4, minY, 4, height);
-    ctx.fillRect(minX, maxY - 4, width, 4);
-
-    ctx.fillStyle = '#8f5f38';
-    ctx.fillRect(minX + 1, minY, 1, height - 4);
-    ctx.fillRect(maxX - 3, minY, 1, height - 4);
-    ctx.fillRect(minX + 1, maxY - 3, width - 2, 1);
-
-    // Bollard caps along the 3 piling pairs
-    for (const piling of this.dockPilings) {
-      const px = Math.round(piling.wx - 3 + BAKE_HALF_W);
-      const py = Math.round(piling.py + BAKE_HALF_H) - 16;
-      ctx.fillStyle = '#3b2313';
-      ctx.fillRect(px, py, 6, 6);
-      ctx.fillStyle = '#b47f52';
-      ctx.fillRect(px + 1, py + 1, 4, 3);
+    this.oceanW = needW;
+    this.oceanH = needH;
+    this.oceanCanvas.width = needW;
+    this.oceanCanvas.height = needH;
+    this.oceanCtx = this.oceanCanvas.getContext('2d');
+    if (this.oceanCtx) {
+      this.oceanImgData = this.oceanCtx.createImageData(needW, needH);
+      this.oceanPixels = new Uint32Array(this.oceanImgData.data.buffer);
     }
   }
 
-  public renderGroundAndOcean(
+  /**
+   * Renders the world-snapped, endian-safe half-res live ocean buffer with:
+   * - synced coastal tide
+   * - world-locked 4x4 Bayer depth bands
+   * - breaking shore surf & frothy lace
+   * - smooth-ramped inward coastal wave trains
+   * - open-sea swells & whitecaps
+   */
+  public renderLiveOcean(
     ctx: CanvasRenderingContext2D,
-    camX: number,
-    camY: number,
+    camLeft: number,
+    camTop: number,
     viewW: number,
     viewH: number,
-    timeSec: number
+    simTime: number
   ): void {
-    const camLeft = Math.floor(camX - viewW / 2);
-    const camTop = Math.floor(camY * Y_SCALE - viewH / 2);
+    this.ensureOceanBuffer(viewW, viewH);
+    const oceanCtx = this.oceanCtx;
+    const oceanImgData = this.oceanImgData;
+    const pixels = this.oceanPixels;
+    if (!oceanCtx || !oceanImgData || !pixels) return;
 
-    // 1. Drifting Infinite Deep Ocean (integer pixel offsets)
-    const scrollX = Math.floor(timeSec * 5);
-    const scrollY = Math.floor(timeSec * 2.5);
-    const offsetX = -posMod(camLeft - scrollX, 128);
-    const offsetY = -posMod(camTop - scrollY, 128);
-    for (let py = offsetY; py < viewH + 128; py += 128) {
-      for (let px = offsetX; px < viewW + 128; px += 128) {
-        ctx.drawImage(this.deepOceanTile, px, py);
-      }
-    }
+    const oceanOriginX = Math.floor(camLeft / 2) * 2;
+    const oceanOriginY = Math.floor(camTop / 2) * 2;
+    const w = this.oceanW;
+    const h = this.oceanH;
+    const grid = this.sdfGrid;
+    const maxGx = SDF_GRID_W - 1;
+    const maxGy = SDF_GRID_H - 1;
 
-    // 2. Blit pre-baked island at exact 1:1 integer pixels
-    const islandDestX = -camLeft - BAKE_HALF_W;
-    const islandDestY = -camTop - BAKE_HALF_H;
-    ctx.drawImage(this.bakedCanvas, islandDestX, islandDestY);
+    let outIdx = 0;
+    for (let py = 0; py < h; py++) {
+      const wyProj = oceanOriginY + py * 2;
+      const fy = (wyProj - SDF_ORIGIN_Y) * SDF_INV_STEP;
+      const gy = Math.floor(fy);
+      const ty = fy - gy;
+      const wyBayer = ((wyProj >> 1) & 3) * 4;
+      const yOut = gy < 0 || gy >= maxGy;
 
-    // 3. Shallow Water Caustics (ocean_surface_anim Row 1, Cols 0-3, ~38 vpx, 4.5 FPS, alpha 0.28)
-    ctx.save();
-    ctx.globalAlpha = 0.28;
-    for (let i = 0; i < this.caustics.length; i++) {
-      const c = this.caustics[i];
-      const wx = c.wx + Math.sin(timeSec * 0.6 + c.phase) * c.driftAmp;
-      const wy = c.wy + Math.cos(timeSec * 0.45 + c.phase) * (c.driftAmp * 0.65);
-      const sx = Math.round(wx - camLeft);
-      const sy = Math.round(wy * Y_SCALE - camTop);
-      if (sx < -28 || sx > viewW + 28 || sy < -28 || sy > viewH + 28) continue;
-      const col = Math.floor(timeSec * 4.5 + c.phase) % 4;
-      SpriteProcessor.drawCell(ctx, 'ocean_surface_anim', col, 1, sx - 19, sy - 19, 38, 38);
-    }
-    ctx.restore();
-
-    // 4. Open-Ocean Rolling Whitecaps (ocean_surface_anim Row 0, Cols 0-3, ~28 vpx, 4.5 FPS)
-    for (let i = 0; i < this.whitecaps.length; i++) {
-      const w = this.whitecaps[i];
-      const cycle = (timeSec * w.speed + w.phase) % 1;
-      const alpha = Math.sin(cycle * Math.PI) * 0.62;
-      if (alpha <= 0.04) continue;
-      const wx = w.baseX + (cycle - 0.5) * w.driftX;
-      const wy = w.baseY;
-      const sx = Math.round(wx - camLeft);
-      const sy = Math.round(wy * Y_SCALE - camTop);
-      if (sx < -24 || sx > viewW + 24 || sy < -24 || sy > viewH + 24) continue;
-      const col = Math.floor(timeSec * 4.5 + w.phase) % 4;
-      ctx.save();
-      ctx.globalAlpha = alpha;
-      SpriteProcessor.drawCell(ctx, 'ocean_surface_anim', col, 0, sx - 14, sy - 14, 28, 28);
-      ctx.restore();
-    }
-
-    // 5. Continuous 360° Curved Shore Surf (2 staggered arcs: +16 px -> -3 px)
-    const count = this.shoreContour.length;
-    for (let i = 0; i < count; i++) {
-      const seg = this.shoreContour[i];
-      if (seg.skipped) continue;
-
-      const baseSx = seg.wx - camLeft;
-      const baseSy = seg.wy * Y_SCALE - camTop;
-      if (baseSx < -48 || baseSx > viewW + 48 || baseSy < -48 || baseSy > viewH + 48) {
-        continue;
-      }
-
-      const next = this.shoreContour[(i + 1) % count];
-      const useNext = !next.skipped;
-      const dxSeg = useNext ? next.wx - seg.wx : -seg.ny * 18;
-      const dySeg = useNext ? next.wy - seg.wy : seg.nx * 18;
-      const segLen = Math.hypot(dxSeg, dySeg);
-      const steps = Math.max(6, Math.ceil(segLen / 3));
-
-      const phase1 = posMod(timeSec * 0.42 + seg.waveOffset, 1);
-      const phase2 = (phase1 + 0.5) % 1;
-
-      for (let k = 0; k < 2; k++) {
-        const phase = k === 0 ? phase1 : phase2;
-        if (phase < 0.12 || phase > 0.88) continue;
-
-        const u = (phase - 0.12) / 0.76;
-        // Slide inward from +16 px shallow water to -3 px wet sand
-        const dist = 16 - u * 19;
-        const peakU = 0.76;
-        const alpha =
-          u < peakU
-            ? Math.sin((u / peakU) * Math.PI * 0.5) * 0.88
-            : Math.max(0, (1 - (u - peakU) / (1 - peakU)) * 0.88);
-        if (alpha <= 0.04) continue;
-
-        ctx.fillStyle = `rgba(155, 232, 245, ${(alpha * 0.78).toFixed(2)})`;
-        for (let s = 0; s <= steps; s++) {
-          const t = s / steps;
-          const wx = useNext ? seg.wx + dxSeg * t : seg.wx + dxSeg * (t - 0.5);
-          const wy = useNext ? seg.wy + dySeg * t : seg.wy + dySeg * (t - 0.5);
-          const nx = useNext ? seg.nx + (next.nx - seg.nx) * t : seg.nx;
-          const ny = useNext ? seg.ny + (next.ny - seg.ny) * t : seg.ny;
-          const nLen = Math.max(Math.hypot(nx, ny), 1e-4);
-          const wobble = Math.sin(t * Math.PI + seg.angle * 3 + timeSec * 1.4) * 1.2;
-          const trailDist = dist + 2.2 + wobble;
-          const sx = Math.round(wx + (nx / nLen) * trailDist - camLeft);
-          const sy = Math.round((wy + (ny / nLen) * trailDist) * Y_SCALE - camTop);
-          ctx.fillRect(sx, sy, 2, 1);
+      for (let px = 0; px < w; px++) {
+        const wx = oceanOriginX + px * 2;
+        let D: number;
+        if (yOut) {
+          D = 1.0;
+        } else {
+          const fx = (wx - SDF_ORIGIN_X) * SDF_INV_STEP;
+          const gx = Math.floor(fx);
+          if (gx < 0 || gx >= maxGx) {
+            D = 1.0;
+          } else {
+            const tx = fx - gx;
+            const i00 = gy * SDF_GRID_W + gx;
+            const v00 = grid[i00];
+            const v10 = grid[i00 + 1];
+            const v01 = grid[i00 + SDF_GRID_W];
+            const v11 = grid[i00 + SDF_GRID_W + 1];
+            const top = v00 + (v10 - v00) * tx;
+            const bot = v01 + (v11 - v01) * tx;
+            D = top + (bot - top) * ty;
+          }
         }
 
-        ctx.fillStyle = `rgba(240, 253, 255, ${alpha.toFixed(2)})`;
-        for (let s = 0; s <= steps; s++) {
-          const t = s / steps;
-          const wx = useNext ? seg.wx + dxSeg * t : seg.wx + dxSeg * (t - 0.5);
-          const wy = useNext ? seg.wy + dySeg * t : seg.wy + dySeg * (t - 0.5);
-          const nx = useNext ? seg.nx + (next.nx - seg.nx) * t : seg.nx;
-          const ny = useNext ? seg.ny + (next.ny - seg.ny) * t : seg.ny;
-          const nLen = Math.max(Math.hypot(nx, ny), 1e-4);
-          const wobble = Math.sin(t * Math.PI + seg.angle * 3 + timeSec * 1.4) * 1.2;
-          const crestDist = dist + wobble;
-          const sx = Math.round(wx + (nx / nLen) * crestDist - camLeft);
-          const sy = Math.round((wy + (ny / nLen) * crestDist) * Y_SCALE - camTop);
-          ctx.fillRect(sx, sy, 2, 2);
+        if (D < -0.022) {
+          pixels[outIdx++] = 0;
+          continue;
         }
+
+        // 2. Synced coastal tide & inward wave trains
+        const warp =
+          0.12 * sinFast(wx * 0.028 - wyProj * 0.022) +
+          0.06 * sinFast(wx * 0.055 + wyProj * 0.041);
+        const waveCycle = simTime * 0.36 + warp;
+        const tide = 0.014 * sinFast(waveCycle * 6.2831853);
+        const Dw = D + tide;
+        if (Dw <= 0.0) {
+          pixels[outIdx++] = 0;
+          continue;
+        }
+
+        // 3. World-locked 4x4 Bayer depth bands
+        const dither = BAYER4[wyBayer + ((wx >> 1) & 3)];
+        const DwBand = Dw + dither;
+        let col: number;
+        let bandTier: 0 | 1 | 2; // 0 = reef/shallow, 1 = mid, 2 = deep
+        if (DwBand <= 0.045) {
+          col = COL_CRYSTAL_SHALLOW;
+          bandTier = 0;
+        } else if (DwBand <= 0.105) {
+          col = COL_SHALLOW_TURQ;
+          bandTier = 0;
+        } else if (DwBand <= 0.175) {
+          col = COL_REEF_CYAN;
+          bandTier = 0;
+        } else if (DwBand <= 0.245) {
+          col = COL_MID_COBALT;
+          bandTier = 1;
+        } else {
+          col = COL_DEEP_OCEAN;
+          bandTier = 2;
+        }
+
+        // 4. Breaking Shore Surf (0.000 < Dw <= 0.016)
+        if (Dw <= 0.006) {
+          col = COL_FOAM_WHITE;
+        } else if (Dw <= 0.016) {
+          const froth = sinFast(wx * 0.22 + wyProj * 0.19);
+          const fT = (Dw - 0.006) / 0.01;
+          if (froth > fT * 1.4 - 0.55) {
+            col = COL_FOAM_WHITE;
+          } else if (froth > fT * 1.2 - 0.9) {
+            col = COL_FOAM_LACE;
+          }
+        } else if (Dw < 0.165) {
+          // 5. Smooth-Ramped Inward Coastal Wave Crests (0.016 < Dw < 0.165)
+          const u = ((D * 17.0 + waveCycle) % 1 + 1) % 1;
+          const shoreFade = Math.min(1, Math.max(0, (0.165 - Dw) / 0.055));
+          const noise = 0.5 + 0.5 * sinFast(wx * 0.17 - wyProj * 0.13 + simTime * 0.9);
+          const strength = shoreFade * (0.45 + 0.55 * noise);
+          if (strength > 0.18) {
+            const crestW = 0.10 * strength;
+            const trailW = 0.22 * strength;
+            const troughW = 0.07 * strength;
+            if (u < crestW) {
+              col = COL_WAVE_CREST;
+            } else if (u < trailW) {
+              col = COL_WAVE_TRAIL;
+            } else if (u > 1.0 - troughW) {
+              col = COL_WAVE_TROUGH;
+            }
+          }
+        }
+
+        // 6. Smooth-Blended Open-Sea Swells & Whitecaps (Dw > 0.105)
+        if (Dw > 0.105) {
+          const openFade = Math.min(1, (Dw - 0.105) / 0.06);
+          const swell =
+            (sinFast(wx * 0.032 + wyProj * 0.095 - simTime * 1.45) +
+              0.55 * sinFast(wx * 0.058 - wyProj * 0.045 - simTime * 1.95)) *
+            openFade;
+          if (swell > 1.32) {
+            col = COL_WHITECAP;
+          } else if (swell > 0.82) {
+            col = bandTier === 2 ? COL_RIDGE_DEEP : bandTier === 1 ? COL_RIDGE_MID : COL_RIDGE_REEF;
+          } else if (swell < -0.78) {
+            col = bandTier === 2 ? COL_TROUGH_DEEP : COL_TROUGH_MID;
+          }
+        }
+
+        pixels[outIdx++] = col;
       }
     }
 
-    // 6. Breaking Sea-Foam Puffs (ocean_surface_anim Row 3, Cols 0-2 ONLY, forward-only then fade)
-    for (let i = 0; i < this.foamPuffs.length; i++) {
-      const p = this.foamPuffs[i];
-      const sx = Math.round(p.wx - camLeft);
-      const sy = Math.round(p.wy * Y_SCALE - camTop);
-      if (sx < -24 || sx > viewW + 24 || sy < -24 || sy > viewH + 24) continue;
-
-      const cycle = (timeSec * (4.5 / 4) + p.phase) % 1;
-      if (cycle > 0.85) continue; // Fade pause before next breaker
-      const col = Math.min(2, Math.floor((cycle / 0.85) * 3)); // Forward-only 0 -> 1 -> 2
-      const fade = cycle > 0.62 ? (0.85 - cycle) / 0.23 : 1.0;
-      ctx.save();
-      ctx.globalAlpha = 0.72 * fade;
-      SpriteProcessor.drawCell(
-        ctx,
-        'ocean_surface_anim',
-        col,
-        3,
-        sx - 15,
-        sy - 15,
-        30,
-        30,
-        p.flipX
-      );
-      ctx.restore();
-    }
-
-    // 7. Dock Piling Ripples (ocean_water_vfx Row 0, Cols 1-3 ONLY, ~22 vpx, 4.5 FPS, alpha 0.60)
-    ctx.save();
-    ctx.globalAlpha = 0.6;
-    for (let i = 0; i < this.dockPilings.length; i++) {
-      const piling = this.dockPilings[i];
-      const sx = Math.round(piling.wx - camLeft);
-      const sy = Math.round(piling.py - camTop);
-      if (sx < -24 || sx > viewW + 24 || sy < -24 || sy > viewH + 24) continue;
-      const col = 1 + (Math.floor(timeSec * 4.5 + piling.phase) % 3); // Cols 1, 2, 3 ONLY
-      SpriteProcessor.drawCell(ctx, 'ocean_water_vfx', col, 0, sx - 11, sy - 9, 22, 22);
-    }
-    ctx.restore();
-
-    // 8. Twinkling Sun Sparkles (ocean_surface_anim Row 2, Cols 0-3, ~20 vpx, 5.5 FPS, alpha 0.74)
-    ctx.save();
-    ctx.globalAlpha = 0.74;
-    for (let i = 0; i < this.sparkles.length; i++) {
-      const sp = this.sparkles[i];
-      const sx = Math.round(sp.wx - camLeft);
-      const sy = Math.round(sp.wy * Y_SCALE - camTop);
-      if (sx < -18 || sx > viewW + 18 || sy < -18 || sy > viewH + 18) continue;
-      const col = Math.floor(timeSec * 5.5 + sp.phase) % 4;
-      SpriteProcessor.drawCell(ctx, 'ocean_surface_anim', col, 2, sx - 10, sy - 10, 20, 20);
-    }
-    ctx.restore();
+    oceanCtx.putImageData(oceanImgData, 0, 0);
+    ctx.drawImage(
+      this.oceanCanvas,
+      oceanOriginX - camLeft,
+      oceanOriginY - camTop,
+      w * 2,
+      h * 2
+    );
   }
 }
