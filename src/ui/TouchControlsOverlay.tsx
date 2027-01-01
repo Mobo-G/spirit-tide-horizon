@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   JOYSTICK_KNOB_CSS,
+  JOYSTICK_MAX_TRAVEL_CSS,
   JOYSTICK_OUTER_CSS,
   UI_CONTROL_CELLS,
   type InputManager,
@@ -121,6 +122,11 @@ export const TouchControlsOverlay: React.FC<TouchControlsOverlayProps> = ({
     pointerEvents: 'none',
   };
 
+  const knobDist = Math.hypot(visualState.knobOffsetX, visualState.knobOffsetY);
+  const knobScale = knobDist > JOYSTICK_MAX_TRAVEL_CSS ? JOYSTICK_MAX_TRAVEL_CSS / knobDist : 1;
+  const clampedKnobX = visualState.knobOffsetX * knobScale;
+  const clampedKnobY = visualState.knobOffsetY * knobScale;
+
   return (
     <div
       style={{
@@ -167,7 +173,7 @@ export const TouchControlsOverlay: React.FC<TouchControlsOverlayProps> = ({
               top: '50%',
               width: `${JOYSTICK_KNOB_CSS}px`,
               height: `${JOYSTICK_KNOB_CSS}px`,
-              transform: `translate(calc(-50% + ${visualState.knobOffsetX}px), calc(-50% + ${visualState.knobOffsetY}px))`,
+              transform: `translate(calc(-50% + ${clampedKnobX}px), calc(-50% + ${clampedKnobY}px))`,
               transition: visualState.joystickActive ? 'none' : 'transform 110ms ease-out',
             }}
           >

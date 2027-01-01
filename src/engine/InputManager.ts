@@ -46,8 +46,8 @@ export const UI_CONTROL_CELLS = {
 
 export const JOYSTICK_OUTER_CSS = 112;
 export const JOYSTICK_KNOB_CSS = 48;
+export const JOYSTICK_MAX_TRAVEL_CSS = 26;
 const JOYSTICK_DEADZONE_CSS = 8;
-const JOYSTICK_MAX_TRAVEL_CSS = 36;
 const BUTTON_HIT_SLOP_CSS = 8;
 
 const ACTION_IDS: TouchActionId[] = [

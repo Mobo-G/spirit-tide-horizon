@@ -63,14 +63,48 @@ interface DrawableItem {
   draw: () => void;
 }
 
+interface TreeRustleState {
+  startTime: number;
+  dir: number;
+  wasNear: boolean;
+}
+
+interface DriftingLeaf {
+  wx: number;
+  py: number;
+  vx: number;
+  vy: number;
+  age: number;
+  life: number;
+  phase: number;
+  color: string;
+}
+
+const LEAF_COLORS = ['#9ce35b', '#c9ec63', '#f5da6c', '#74c94c'] as const;
+const MAX_LEAVES = 18;
+const RUSTLE_DURATION = 0.4;
+const RUSTLE_AMP = 0.035;
+const RUSTLE_DIST = 22;
+
 export class Renderer {
   public camX: number;
   public camY: number;
   private treeAlphas = new Map<string, number>();
+  private treeRustles = new Map<string, TreeRustleState>();
+  private leaves: DriftingLeaf[] = [];
+  private lastLeafTimeSec: number | null = null;
+  private leafRngState = 0x1eaf2027;
 
   constructor(initialX: number, initialY: number) {
     this.camX = initialX;
     this.camY = initialY;
+  }
+
+  private nextLeafRand(): number {
+    let t = (this.leafRngState = (this.leafRngState + 0x6d2b79f5) | 0);
+    t = Math.imul(t ^ (t >>> 15), 1 | t);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   }
 
   public snapCamera(x: number, y: number): void {
@@ -118,6 +152,7 @@ export class Renderer {
 
     // 2. Collect Y-sorted ground shadows, foliage, props, and hero
     const drawList: DrawableItem[] = [];
+    const visibleTrees: WorldProp[] = [];
 
     for (let i = 0; i < world.props.length; i++) {
       const prop = world.props[i];
@@ -133,6 +168,20 @@ export class Renderer {
         drawList.push({
           sortKey: prop.y - 2,
           draw: () => this.drawProp(ctx, prop, sx, sy, timeSec, 1.0),
+        });
+        continue;
+      }
+
+      if (prop.kind === 'tree') {
+        visibleTrees.push(prop);
+        const canopyAlpha = this.computePropAlpha(prop, heroWorldX, heroWorldY, heroScreenX, heroScreenY, sx, sy);
+        const rustleWobble = this.computeTreeRustle(prop, hero, heroWorldX, heroWorldY, timeSec);
+        drawList.push({
+          sortKey: prop.y,
+          draw: () => {
+            this.drawPropShadow(ctx, prop, sx, sy);
+            this.drawTreeSwaying(ctx, prop, sx, sy, timeSec, canopyAlpha, rustleWobble);
+          },
         });
         continue;
       }
@@ -159,10 +208,13 @@ export class Renderer {
       drawList[i].draw();
     }
 
-    // 3. Campfire embers + warm amber/gold halos + pulsing cyan Seal Obelisk aura
+    // 3. Ambient 2x2 sunlit green/gold pixel leaves gently drifting down-right from oak canopies
+    this.updateAndDrawDriftingLeaves(ctx, visibleTrees, camLeft, camTop, viewW, viewH, timeSec);
+
+    // 4. Campfire embers + warm amber/gold halos + pulsing cyan Seal Obelisk aura
     this.drawPropLightingAndParticles(ctx, world, camLeft, camTop, viewW, viewH, timeSec);
 
-    // 4. Optional Geometry Hitbox Overlay
+    // 5. Optional Geometry Hitbox Overlay
     if (showHitboxes) {
       this.drawDebugOverlay(ctx, world, heroWorldX, heroWorldY, hero.radius, camLeft, camTop);
     }
@@ -240,6 +292,142 @@ export class Renderer {
     const next = prev + (target - prev) * 0.16;
     this.treeAlphas.set(prop.id, next);
     return next;
+  }
+
+  private computeTreeRustle(
+    prop: WorldProp,
+    hero: HeroRenderState,
+    heroWorldX: number,
+    heroWorldY: number,
+    timeSec: number
+  ): number {
+    const dist = Math.hypot(heroWorldX - prop.x, heroWorldY - prop.y);
+    const isNear = dist <= RUSTLE_DIST;
+    let state = this.treeRustles.get(prop.id);
+
+    if (isNear && hero.isMoving) {
+      if (!state || !state.wasNear || timeSec - state.startTime > RUSTLE_DURATION * 0.65) {
+        const pushDir = hero.vx !== 0 ? Math.sign(hero.vx) : heroWorldX < prop.x ? 1 : -1;
+        state = {
+          startTime: timeSec,
+          dir: pushDir || 1,
+          wasNear: true,
+        };
+        this.treeRustles.set(prop.id, state);
+      }
+    } else if (state && !isNear) {
+      state.wasNear = false;
+    }
+
+    if (!state) return 0;
+    const elapsed = timeSec - state.startTime;
+    if (elapsed < 0 || elapsed >= RUSTLE_DURATION) return 0;
+
+    // +0.035 amplitude damped smoothly over 0.4s
+    const damp = 1 - elapsed / RUSTLE_DURATION;
+    return state.dir * RUSTLE_AMP * damp * Math.cos(elapsed * 22);
+  }
+
+  private drawTreeSwaying(
+    ctx: CanvasRenderingContext2D,
+    prop: WorldProp,
+    sx: number,
+    sy: number,
+    timeSec: number,
+    alpha: number,
+    rustleWobble: number
+  ): void {
+    // Always use ONLY Col 0, Row 0 of props_trees_sway so the trunk never slides or pops
+    const bounds = SpriteProcessor.getBounds(prop.sheetKey, 0, 0);
+    const scale = prop.drawHeight / Math.max(1, bounds.sh);
+
+    const speedMult = prop.speedMult ?? 1.0;
+    const t = timeSec * speedMult;
+    const sway =
+      Math.sin(t * 1.9 + prop.phase) * 0.042 +
+      Math.sin(t * 3.7 + prop.phase * 1.7) * 0.015 +
+      rustleWobble;
+
+    ctx.save();
+    if (alpha < 0.999) {
+      ctx.globalAlpha = alpha;
+    }
+    ctx.translate(sx, sy);
+    ctx.transform(1, 0, -sway, 1, 0, 0);
+    SpriteProcessor.drawTrimmedUniform(ctx, prop.sheetKey, 0, 0, 0, 0, scale, 0.5, 1);
+    ctx.restore();
+  }
+
+  private updateAndDrawDriftingLeaves(
+    ctx: CanvasRenderingContext2D,
+    visibleTrees: WorldProp[],
+    camLeft: number,
+    camTop: number,
+    viewW: number,
+    viewH: number,
+    timeSec: number
+  ): void {
+    const dt =
+      this.lastLeafTimeSec === null
+        ? 0
+        : Math.min(0.05, Math.max(0, timeSec - this.lastLeafTimeSec));
+    this.lastLeafTimeSec = timeSec;
+
+    // Advance & prune expired or far-offscreen leaves
+    for (let i = this.leaves.length - 1; i >= 0; i--) {
+      const leaf = this.leaves[i];
+      leaf.age += dt;
+      leaf.wx += (leaf.vx + Math.sin(timeSec * 2.6 + leaf.phase) * 8) * dt;
+      leaf.py += (leaf.vy + Math.cos(timeSec * 2.1 + leaf.phase) * 2.5) * dt;
+
+      const sx = leaf.wx - camLeft;
+      const sy = leaf.py - camTop;
+      if (
+        leaf.age >= leaf.life ||
+        sx < -40 ||
+        sx > viewW + 40 ||
+        sy < -40 ||
+        sy > viewH + 40
+      ) {
+        this.leaves.splice(i, 1);
+      }
+    }
+
+    // Spawn new ambient leaves from visible oak canopies up to pool size ~18
+    if (visibleTrees.length > 0) {
+      const targetCount = Math.min(MAX_LEAVES, Math.max(6, visibleTrees.length * 4));
+      while (this.leaves.length < targetCount) {
+        const tree = visibleTrees[Math.floor(this.nextLeafRand() * visibleTrees.length)];
+        const preAge = this.leaves.length < 8 ? this.nextLeafRand() * 1.8 : 0;
+        const life = 2.8 + this.nextLeafRand() * 1.9;
+        this.leaves.push({
+          wx: tree.x + (this.nextLeafRand() * 2 - 1) * 28,
+          py: tree.y * Y_SCALE - (42 + this.nextLeafRand() * 34),
+          vx: 10 + this.nextLeafRand() * 11,
+          vy: 10 + this.nextLeafRand() * 9,
+          age: preAge,
+          life,
+          phase: this.nextLeafRand() * Math.PI * 2,
+          color: LEAF_COLORS[Math.floor(this.nextLeafRand() * LEAF_COLORS.length)],
+        });
+      }
+    }
+
+    // Draw crisp 2x2 pixel leaves with smooth fade-in / fade-out
+    for (let i = 0; i < this.leaves.length; i++) {
+      const leaf = this.leaves[i];
+      const u = leaf.age / leaf.life;
+      const alpha = u < 0.15 ? u / 0.15 : u > 0.78 ? (1 - u) / 0.22 : 1.0;
+      if (alpha <= 0.05) continue;
+
+      const sx = Math.round(leaf.wx - camLeft);
+      const sy = Math.round(leaf.py - camTop);
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, Math.min(0.92, alpha * 0.92));
+      ctx.fillStyle = leaf.color;
+      ctx.fillRect(sx, sy, 2, 2);
+      ctx.restore();
+    }
   }
 
   private drawProp(

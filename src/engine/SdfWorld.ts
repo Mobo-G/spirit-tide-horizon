@@ -40,10 +40,34 @@ export interface WorldProp {
   /** Optional explicit frame list for animated props (e.g. obelisk pulsing cols [2,3]) */
   animCols?: number[];
   phase: number;
+  /** Optional sway speed multiplier (0.9..1.15 for oak trees) */
+  speedMult?: number;
   /** Target drawn height in virtual px */
   drawHeight: number;
   /** Optional target drawn width in virtual px (overrides drawHeight aspect when set) */
   drawWidth?: number;
+}
+
+interface ShorePoint {
+  angle: number;
+  wx: number;
+  wy: number;
+  nx: number;
+  ny: number;
+  waveOffset: number;
+  skipped: boolean;
+}
+
+interface DockPilingPoint {
+  wx: number;
+  py: number;
+}
+
+interface CausticPoint {
+  wx: number;
+  wy: number;
+  phase: number;
+  wide: boolean;
 }
 
 const BAYER_4X4 = [
@@ -160,6 +184,9 @@ export class SdfWorld {
   private readonly bakedCanvas: HTMLCanvasElement;
   private readonly bakedCtx: CanvasRenderingContext2D | null;
   private readonly deepOceanTile: HTMLCanvasElement;
+  private readonly shoreContour: ShorePoint[] = [];
+  private readonly dockPilings: DockPilingPoint[] = [];
+  private readonly caustics: CausticPoint[] = [];
   private bakedFromReadySprites = false;
   private unsubscribeReady: (() => void) | null = null;
 
@@ -176,6 +203,9 @@ export class SdfWorld {
     this.deepOceanTile.height = 128;
 
     this.populateProps();
+    this.buildShoreContour();
+    this.buildDockPilingPoints();
+    this.buildCaustics();
     this.bakeIsland();
 
     // Automatically re-bake once real PNG sprite sheets finish loading
@@ -444,9 +474,10 @@ export class SdfWorld {
         sheetKey: 'props_trees_sway',
         row: 0,
         col: 0,
-        animated: true,
-        animFps: 3.2 + rng() * 0.8,
+        animated: false,
+        animFps: 0,
         phase: rng() * Math.PI * 2,
+        speedMult: 0.9 + rng() * 0.25,
         drawHeight: 84 + Math.round(rng() * 10), // 84-94 vpx
       };
       this.props.push(tree);
@@ -520,6 +551,114 @@ export class SdfWorld {
         drawHeight: 16 + Math.round(rng() * 6), // 16-22 vpx
       });
       beachCount++;
+    }
+  }
+
+  /**
+   * Pre-computes 180 evenly spaced shoreline contour points where sampleSdf(wx, wy) ~= 0,
+   * paired with outward unit normals and smooth wave offsets (skipping dockRect).
+   */
+  private buildShoreContour(): void {
+    this.shoreContour.length = 0;
+    const count = 180;
+    const cx = this.biome.center.x;
+    const cy = this.biome.center.y;
+    const rx = this.biome.radius.rx;
+    const ry = this.biome.radius.ry;
+
+    for (let i = 0; i < count; i++) {
+      const angle = (i / count) * Math.PI * 2;
+      const cosA = Math.cos(angle);
+      const sinA = Math.sin(angle);
+
+      // Binary search exact zero crossing of sampleSdf along this ray
+      let lo = 0.80;
+      let hi = 1.25;
+      for (let iter = 0; iter < 14; iter++) {
+        const mid = (lo + hi) * 0.5;
+        const d = this.sampleSdf(cx + cosA * rx * mid, cy + sinA * ry * mid);
+        if (d < 0) lo = mid;
+        else hi = mid;
+      }
+      const s = (lo + hi) * 0.5;
+      const wx = cx + cosA * rx * s;
+      const wy = cy + sinA * ry * s;
+      const n = this.sampleNormal(wx, wy);
+      const skipped = isInsideDockRect(wx, wy, 4);
+      const waveOffset = Math.sin(angle * 2.0) * 0.12 + Math.cos(angle * 5.0) * 0.06;
+
+      this.shoreContour.push({
+        angle,
+        wx,
+        wy,
+        nx: n.nx,
+        ny: n.ny,
+        waveOffset,
+        skipped,
+      });
+    }
+  }
+
+  /**
+   * Stores the exact water-line base coordinates for the 6 southern wooden dock pilings.
+   */
+  private buildDockPilingPoints(): void {
+    this.dockPilings.length = 0;
+    const minX = Math.round(DOCK_RECT.minX + BAKE_HALF_W);
+    const maxX = Math.round(DOCK_RECT.maxX + BAKE_HALF_W);
+    const minY = Math.round(DOCK_RECT.minY * Y_SCALE + BAKE_HALF_H);
+    const maxY = Math.round(DOCK_RECT.maxY * Y_SCALE + BAKE_HALF_H);
+    const height = maxY - minY;
+    const pilingYs = [
+      minY + Math.round(height * 0.25),
+      minY + Math.round(height * 0.62),
+      maxY,
+    ];
+    for (const py of pilingYs) {
+      for (const px of [minX + 2, maxX - 8]) {
+        this.dockPilings.push({
+          wx: px + 3 - BAKE_HALF_W,
+          py: py + 13 - BAKE_HALF_H,
+        });
+      }
+    }
+  }
+
+  /**
+   * Generates deterministic caustic/sun sparkle anchors strictly inside 0.02 < D < 0.14
+   * (~220 around the perimeter so ~28 are visible in any coastal viewport frame).
+   */
+  private buildCaustics(): void {
+    this.caustics.length = 0;
+    const rng = createMulberry32(0xca571c51);
+    const total = 220;
+    const cx = this.biome.center.x;
+    const cy = this.biome.center.y;
+    const rx = this.biome.radius.rx;
+    const ry = this.biome.radius.ry;
+
+    for (let i = 0; i < total; i++) {
+      const angle = (i / total) * Math.PI * 2 + (rng() - 0.5) * 0.04;
+      const cosA = Math.cos(angle);
+      const sinA = Math.sin(angle);
+      let mod = 0;
+      for (const h of this.biome.harmonics) {
+        mod += Math.sin(angle * h.freq + h.phase) * h.amp;
+      }
+      const dTarget = 0.024 + rng() * 0.112; // Strictly within 0.02 < D < 0.14
+      const s = 1 + mod + dTarget;
+      const wx = cx + cosA * rx * s;
+      const wy = cy + sinA * ry * s;
+      const dCheck = this.sampleSdf(wx, wy);
+      if (dCheck <= 0.02 || dCheck >= 0.14) continue;
+      if (isInsideDockRect(wx, wy, 4)) continue;
+
+      this.caustics.push({
+        wx,
+        wy,
+        phase: rng() * Math.PI * 2,
+        wide: rng() > 0.45,
+      });
     }
   }
 
@@ -929,8 +1068,8 @@ export class SdfWorld {
   }
 
   /**
-   * Renders the infinite seamless deep ocean + 1:1 pre-baked SDF island + lightweight
-   * 60 FPS animated water glints & coastal white foam pulses inside the visible rect.
+   * Renders the drifting infinite seamless deep ocean + 1:1 pre-baked SDF island +
+   * rolling 2-cycle shoreline surf arcs + expanding dock piling ripples + shallow caustics.
    */
   public renderGroundAndOcean(
     ctx: CanvasRenderingContext2D,
@@ -943,9 +1082,11 @@ export class SdfWorld {
     const camLeft = Math.floor(camX - viewW / 2);
     const camTop = Math.floor(camY * Y_SCALE - viewH / 2);
 
-    // 1. Infinite Seamless Deep Ocean (128x128 mirror-wrapped tile from ocean_water_tiles r0,c0)
-    const offsetX = -posMod(camLeft, 128);
-    const offsetY = -posMod(camTop, 128);
+    // 1. Drifting Infinite Seamless Deep Ocean (integer pixel offsets)
+    const scrollX = Math.floor(timeSec * 5);
+    const scrollY = Math.floor(timeSec * 2.5);
+    const offsetX = -posMod(camLeft - scrollX, 128);
+    const offsetY = -posMod(camTop - scrollY, 128);
     for (let py = offsetY; py < viewH + 128; py += 128) {
       for (let px = offsetX; px < viewW + 128; px += 128) {
         ctx.drawImage(this.deepOceanTile, px, py);
@@ -957,39 +1098,131 @@ export class SdfWorld {
     const islandDestY = -camTop - BAKE_HALF_H;
     ctx.drawImage(this.bakedCanvas, islandDestX, islandDestY);
 
-    // 3. Lightweight 60 FPS animated water glints & coastal white foam pulses in viewport
-    const step = 30;
-    const worldMinX = Math.floor(camLeft / step) * step;
-    const worldMaxX = camLeft + viewW + step;
-    const projMinY = Math.floor(camTop / step) * step;
-    const projMaxY = camTop + viewH + step;
+    // 3. Rolling Curved Surf Waves (2 staggered inward wave cycles per shore segment)
+    const count = this.shoreContour.length;
+    for (let i = 0; i < count; i++) {
+      const seg = this.shoreContour[i];
+      if (seg.skipped) continue;
 
-    for (let py = projMinY; py <= projMaxY; py += step) {
-      const wy = py / Y_SCALE;
-      const sy = Math.round(py - camTop);
-      for (let wx = worldMinX; wx <= worldMaxX; wx += step) {
-        const d = this.sampleSdf(wx, wy);
-        if (d < -0.015) continue;
+      const baseSx = seg.wx - camLeft;
+      const baseSy = seg.wy * Y_SCALE - camTop;
+      if (baseSx < -56 || baseSx > viewW + 56 || baseSy < -56 || baseSy > viewH + 56) {
+        continue;
+      }
 
-        const sx = Math.round(wx - camLeft);
-        if (d <= 0.036) {
-          const pulse = Math.sin(timeSec * 2.8 + wx * 0.038 + wy * 0.032);
-          if (pulse > 0.25) {
-            const alpha = (pulse - 0.25) * 0.65;
-            ctx.fillStyle = `rgba(238, 251, 255, ${alpha.toFixed(2)})`;
-            const w = 5 + Math.round(pulse * 7);
-            ctx.fillRect(sx - Math.floor(w / 2), sy, w, 2);
-          }
+      const next = this.shoreContour[(i + 1) % count];
+      const useNext = !next.skipped;
+      const dxSeg = useNext ? next.wx - seg.wx : -seg.ny * 18;
+      const dySeg = useNext ? next.wy - seg.wy : seg.nx * 18;
+      const segLen = Math.hypot(dxSeg, dySeg);
+      const steps = Math.max(6, Math.ceil(segLen / 3));
+
+      const phase1 = posMod(timeSec * 0.42 + seg.waveOffset, 1);
+      const phase2 = (phase1 + 0.5) % 1;
+
+      for (let k = 0; k < 2; k++) {
+        const phase = k === 0 ? phase1 : phase2;
+        if (phase < 0.15 || phase > 0.85) continue;
+
+        const u = (phase - 0.15) / 0.70; // 0 -> 1
+        // Slide inward from +22 px outward along normal to -4 px onto wet sand
+        const dist = 22 - u * 26;
+        // Peak opacity right at the wet beach line (u ~= 0.76), fading cleanly as it recedes
+        const peakU = 0.76;
+        const alpha =
+          u < peakU
+            ? Math.sin((u / peakU) * Math.PI * 0.5) * 0.9
+            : Math.max(0, (1 - (u - peakU) / (1 - peakU)) * 0.9);
+        if (alpha <= 0.04) continue;
+
+        // Crisp 1px trailing band (#9be8f5) offset outward behind the crest
+        ctx.fillStyle = `rgba(155, 232, 245, ${(alpha * 0.78).toFixed(2)})`;
+        for (let s = 0; s <= steps; s++) {
+          const t = s / steps;
+          const wx = useNext ? seg.wx + dxSeg * t : seg.wx + dxSeg * (t - 0.5);
+          const wy = useNext ? seg.wy + dySeg * t : seg.wy + dySeg * (t - 0.5);
+          const nx = useNext ? seg.nx + (next.nx - seg.nx) * t : seg.nx;
+          const ny = useNext ? seg.ny + (next.ny - seg.ny) * t : seg.ny;
+          const nLen = Math.max(Math.hypot(nx, ny), 1e-4);
+          const unx = nx / nLen;
+          const uny = ny / nLen;
+          const wobble = Math.sin(t * Math.PI + seg.angle * 3 + timeSec * 1.4) * 1.4;
+          const trailDist = dist + 2.5 + wobble;
+          const sx = Math.round(wx + unx * trailDist - camLeft);
+          const sy = Math.round((wy + uny * trailDist) * Y_SCALE - camTop);
+          ctx.fillRect(sx, sy, 2, 1);
+        }
+
+        // Crisp 2px crest (#f0fdff)
+        ctx.fillStyle = `rgba(240, 253, 255, ${alpha.toFixed(2)})`;
+        for (let s = 0; s <= steps; s++) {
+          const t = s / steps;
+          const wx = useNext ? seg.wx + dxSeg * t : seg.wx + dxSeg * (t - 0.5);
+          const wy = useNext ? seg.wy + dySeg * t : seg.wy + dySeg * (t - 0.5);
+          const nx = useNext ? seg.nx + (next.nx - seg.nx) * t : seg.nx;
+          const ny = useNext ? seg.ny + (next.ny - seg.ny) * t : seg.ny;
+          const nLen = Math.max(Math.hypot(nx, ny), 1e-4);
+          const unx = nx / nLen;
+          const uny = ny / nLen;
+          const wobble = Math.sin(t * Math.PI + seg.angle * 3 + timeSec * 1.4) * 1.4;
+          const crestDist = dist + wobble;
+          const sx = Math.round(wx + unx * crestDist - camLeft);
+          const sy = Math.round((wy + uny * crestDist) * Y_SCALE - camTop);
+          ctx.fillRect(sx, sy, 2, 2);
+        }
+      }
+    }
+
+    // 4. Expanding pixel water rings around the 6 southern wooden dock piling bases
+    for (let i = 0; i < this.dockPilings.length; i++) {
+      const piling = this.dockPilings[i];
+      const sxCenter = piling.wx - camLeft;
+      const syCenter = piling.py - camTop;
+      if (sxCenter < -24 || sxCenter > viewW + 24 || syCenter < -24 || syCenter > viewH + 24) {
+        continue;
+      }
+
+      const pPhase = (timeSec * 0.55 + i * 0.21) % 1;
+      const rx = 4 + pPhase * 9;
+      const ry = 2 + pPhase * 4;
+      const alpha = (1 - pPhase) * 0.65;
+      const dots = 14;
+      for (let d = 0; d < dots; d++) {
+        const ang = (d / dots) * Math.PI * 2;
+        const px = Math.round(sxCenter + Math.cos(ang) * rx);
+        const py = Math.round(syCenter + Math.sin(ang) * ry);
+        ctx.fillStyle =
+          Math.sin(ang) > 0
+            ? `rgba(240, 253, 255, ${alpha.toFixed(2)})`
+            : `rgba(155, 232, 245, ${(alpha * 0.8).toFixed(2)})`;
+        ctx.fillRect(px, py, 2, 1);
+      }
+    }
+
+    // 5. Shallow water caustics & sun sparkles strictly inside 0.02 < D < 0.14
+    let renderedCaustics = 0;
+    for (let i = 0; i < this.caustics.length && renderedCaustics < 34; i++) {
+      const pt = this.caustics[i];
+      const sx = Math.round(pt.wx - camLeft);
+      const sy = Math.round(pt.wy * Y_SCALE - camTop);
+      if (sx < -6 || sx > viewW + 6 || sy < -6 || sy > viewH + 6) continue;
+      renderedCaustics++;
+
+      const h =
+        Math.sin(timeSec * 2.1 + pt.wx * 0.041 + pt.phase) * 0.45 +
+        Math.sin(timeSec * 3.3 - pt.wy * 0.053 + pt.phase * 1.4) * 0.35 +
+        Math.sin(timeSec * 1.5 + (pt.wx + pt.wy) * 0.029) * 0.2;
+      if (h > 0.22) {
+        const alpha = Math.min(0.95, ((h - 0.22) / 0.78) * 1.15);
+        ctx.fillStyle =
+          h > 0.58
+            ? `rgba(240, 253, 255, ${alpha.toFixed(2)})`
+            : `rgba(164, 242, 255, ${(alpha * 0.88).toFixed(2)})`;
+        if (pt.wide) {
+          ctx.fillRect(sx - 1, sy, 3, 1);
+          if (h > 0.65) ctx.fillRect(sx, sy - 1, 1, 1);
         } else {
-          const g =
-            Math.sin(timeSec * 1.9 + wx * 0.031) * 0.45 +
-            Math.sin(timeSec * 2.7 - wy * 0.047) * 0.35 +
-            Math.sin(timeSec * 1.3 + (wx + wy) * 0.023) * 0.2;
-          if (g > 0.7) {
-            ctx.fillStyle = `rgba(182, 240, 255, ${((g - 0.7) * 1.5).toFixed(2)})`;
-            ctx.fillRect(sx, sy, 5, 1);
-            ctx.fillRect(sx + 2, sy - 1, 1, 1);
-          }
+          ctx.fillRect(sx, sy, 2, 2);
         }
       }
     }
