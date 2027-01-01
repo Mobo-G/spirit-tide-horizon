@@ -31,28 +31,40 @@ body,
   -webkit-touch-callout: none;
 }
 
-.app-viewport {
+.game-shell {
   position: fixed;
   inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
-  background: radial-gradient(circle at 50% 45%, #122a46 0%, #091321 100%);
+  width: 100%;
+  height: 100%;
+  background-color: #163554;
   overflow: hidden;
+  touch-action: none;
 }
 
-.game-canvas {
+.pixel-canvas {
   display: block;
   width: 100%;
   height: 100%;
-  max-width: calc(100vh * 16 / 9);
-  max-height: calc(100vw * 9 / 16);
-  aspect-ratio: 16 / 9;
   image-rendering: pixelated;
   image-rendering: crisp-edges;
-  background-color: #0b1d33;
-  box-shadow: 0 0 0 1px rgba(102, 198, 255, 0.2), 0 16px 40px rgba(0, 0, 0, 0.55);
+  background-color: #163554;
+}
+
+.biome-pill {
+  position: fixed;
+  top: calc(8px + var(--safe-top));
+  left: calc(8px + var(--safe-left));
+  z-index: 30;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: rgba(7, 20, 36, 0.72);
+  border: 1px solid rgba(126, 227, 255, 0.42);
+  color: #dff6ff;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  backdrop-filter: blur(4px);
+  pointer-events: none;
 }
 
 .overlay-fullscreen {

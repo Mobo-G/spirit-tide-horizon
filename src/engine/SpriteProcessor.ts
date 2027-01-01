@@ -1,0 +1,508 @@
+import {
+  ASSET_MANIFEST,
+  type ChromaKeyMode,
+  type Phase1AssetSheetDef,
+} from '../data/AssetManifest';
+import { PlatformBridge } from '../platform/PlatformBridge';
+
+export interface SpriteBounds {
+  /** Sheet-relative source X */
+  sx: number;
+  /** Sheet-relative source Y */
+  sy: number;
+  /** Tight opaque width */
+  sw: number;
+  /** Tight opaque height */
+  sh: number;
+  /** Cell-relative offset X from cell left */
+  cellOx: number;
+  /** Cell-relative offset Y from cell top */
+  cellOy: number;
+  /** True when the cell contained at least one valid cluster pixel */
+  valid: boolean;
+}
+
+export interface ProcessedSheet {
+  def: Phase1AssetSheetDef;
+  canvas: HTMLCanvasElement;
+  cellW: number;
+  cellH: number;
+  isFallback: boolean;
+  /** Indexed by row * cols + col */
+  bounds: SpriteBounds[];
+}
+
+type ReadyListener = () => void;
+
+const CONCURRENCY = 6;
+const MAX_RETRIES = 2;
+const MIN_CLUSTER_PIXELS = 24;
+
+function applyChromaKey(data: Uint8ClampedArray, mode: ChromaKeyMode): void {
+  if (mode === 'alpha') return;
+
+  if (mode === '#00FF00') {
+    for (let i = 0; i < data.length; i += 4) {
+      const r = data[i];
+      const g = data[i + 1];
+      const b = data[i + 2];
+      const maxRB = r > b ? r : b;
+      const dom = g - maxRB;
+      if (g > 135 && dom > 52) {
+        data[i + 3] = 0;
+      } else if (g > 105 && dom > 22) {
+        const alpha = Math.round(255 * (1 - (dom - 22) / 30));
+        data[i + 3] = alpha < 0 ? 0 : alpha > 255 ? 255 : alpha;
+        data[i + 1] = maxRB;
+      }
+    }
+    return;
+  }
+
+  // '#FF00FF'
+  for (let i = 0; i < data.length; i += 4) {
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
+    const minRB = r < b ? r : b;
+    const dom = minRB - g;
+    if (dom > 52) {
+      data[i + 3] = 0;
+    } else if (dom > 22) {
+      const alpha = Math.round(255 * (1 - (dom - 22) / 30));
+      data[i + 3] = alpha < 0 ? 0 : alpha > 255 ? 255 : alpha;
+      const cap = Math.min(255, g + 16);
+      if (r > cap) data[i] = cap;
+      if (b > cap) data[i + 2] = cap;
+    }
+  }
+}
+
+/**
+ * Computes tight opaque bounding box for a single cell using pixels with alpha >= 128,
+ * ignoring detached connected components smaller than MIN_CLUSTER_PIXELS so stray
+ * corner stars or specks never shift frame anchors.
+ */
+function computeCellBounds(
+  data: Uint8ClampedArray,
+  sheetWidth: number,
+  cellX: number,
+  cellY: number,
+  cellW: number,
+  cellH: number,
+  skipClusterFilter: boolean
+): SpriteBounds {
+  if (skipClusterFilter) {
+    return {
+      sx: cellX,
+      sy: cellY,
+      sw: cellW,
+      sh: cellH,
+      cellOx: 0,
+      cellOy: 0,
+      valid: true,
+    };
+  }
+
+  const total = cellW * cellH;
+  const visited = new Uint8Array(total);
+  const queue = new Int32Array(total);
+
+  let minX = cellW;
+  let minY = cellH;
+  let maxX = -1;
+  let maxY = -1;
+
+  // Also track fallback bounds in case every component is tiny
+  let rawMinX = cellW;
+  let rawMinY = cellH;
+  let rawMaxX = -1;
+  let rawMaxY = -1;
+
+  for (let ly = 0; ly < cellH; ly++) {
+    const sy = cellY + ly;
+    for (let lx = 0; lx < cellW; lx++) {
+      const idx = ly * cellW + lx;
+      if (visited[idx]) continue;
+      const alpha = data[(sy * sheetWidth + (cellX + lx)) * 4 + 3];
+      if (alpha < 128) continue;
+
+      // BFS 4-connected component
+      let head = 0;
+      let tail = 0;
+      queue[tail++] = idx;
+      visited[idx] = 1;
+
+      let cMinX = lx;
+      let cMinY = ly;
+      let cMaxX = lx;
+      let cMaxY = ly;
+
+      while (head < tail) {
+        const cur = queue[head++];
+        const cx = cur % cellW;
+        const cy = (cur - cx) / cellW;
+
+        if (cx < cMinX) cMinX = cx;
+        if (cx > cMaxX) cMaxX = cx;
+        if (cy < cMinY) cMinY = cy;
+        if (cy > cMaxY) cMaxY = cy;
+
+        if (cx > 0) {
+          const n = cur - 1;
+          if (!visited[n] && data[((cellY + cy) * sheetWidth + (cellX + cx - 1)) * 4 + 3] >= 128) {
+            visited[n] = 1;
+            queue[tail++] = n;
+          }
+        }
+        if (cx + 1 < cellW) {
+          const n = cur + 1;
+          if (!visited[n] && data[((cellY + cy) * sheetWidth + (cellX + cx + 1)) * 4 + 3] >= 128) {
+            visited[n] = 1;
+            queue[tail++] = n;
+          }
+        }
+        if (cy > 0) {
+          const n = cur - cellW;
+          if (!visited[n] && data[((cellY + cy - 1) * sheetWidth + (cellX + cx)) * 4 + 3] >= 128) {
+            visited[n] = 1;
+            queue[tail++] = n;
+          }
+        }
+        if (cy + 1 < cellH) {
+          const n = cur + cellW;
+          if (!visited[n] && data[((cellY + cy + 1) * sheetWidth + (cellX + cx)) * 4 + 3] >= 128) {
+            visited[n] = 1;
+            queue[tail++] = n;
+          }
+        }
+      }
+
+      if (cMinX < rawMinX) rawMinX = cMinX;
+      if (cMinY < rawMinY) rawMinY = cMinY;
+      if (cMaxX > rawMaxX) rawMaxX = cMaxX;
+      if (cMaxY > rawMaxY) rawMaxY = cMaxY;
+
+      if (tail >= MIN_CLUSTER_PIXELS) {
+        if (cMinX < minX) minX = cMinX;
+        if (cMinY < minY) minY = cMinY;
+        if (cMaxX > maxX) maxX = cMaxX;
+        if (cMaxY > maxY) maxY = cMaxY;
+      }
+    }
+  }
+
+  if (maxX < 0) {
+    if (rawMaxX >= 0) {
+      return {
+        sx: cellX + rawMinX,
+        sy: cellY + rawMinY,
+        sw: rawMaxX - rawMinX + 1,
+        sh: rawMaxY - rawMinY + 1,
+        cellOx: rawMinX,
+        cellOy: rawMinY,
+        valid: true,
+      };
+    }
+    return {
+      sx: cellX,
+      sy: cellY,
+      sw: 1,
+      sh: 1,
+      cellOx: 0,
+      cellOy: 0,
+      valid: false,
+    };
+  }
+
+  return {
+    sx: cellX + minX,
+    sy: cellY + minY,
+    sw: maxX - minX + 1,
+    sh: maxY - minY + 1,
+    cellOx: minX,
+    cellOy: minY,
+    valid: true,
+  };
+}
+
+function createFallbackSheet(def: Phase1AssetSheetDef): ProcessedSheet {
+  const w = def.cols * def.cellW;
+  const h = def.rows * def.cellH;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  const bounds: SpriteBounds[] = [];
+
+  if (ctx) {
+    ctx.imageSmoothingEnabled = false;
+    for (let r = 0; r < def.rows; r++) {
+      for (let c = 0; c < def.cols; c++) {
+        const cx = c * def.cellW;
+        const cy = r * def.cellH;
+        if (def.chromaKey === 'alpha') {
+          ctx.fillStyle = def.fallbackColor;
+          ctx.fillRect(cx, cy, def.cellW, def.cellH);
+          ctx.fillStyle = 'rgba(255,255,255,0.08)';
+          ctx.fillRect(cx + 2, cy + 2, def.cellW - 4, 2);
+          ctx.fillRect(cx + 2, cy + 2, 2, def.cellH - 4);
+        } else {
+          ctx.fillStyle = def.fallbackColor;
+          const padX = Math.floor(def.cellW * 0.25);
+          const padY = Math.floor(def.cellH * 0.2);
+          ctx.fillRect(cx + padX, cy + padY, def.cellW - padX * 2, def.cellH - padY * 2);
+          ctx.strokeStyle = 'rgba(0,0,0,0.35)';
+          ctx.strokeRect(
+            cx + padX + 0.5,
+            cy + padY + 0.5,
+            def.cellW - padX * 2 - 1,
+            def.cellH - padY * 2 - 1
+          );
+        }
+        bounds.push({
+          sx: cx,
+          sy: cy,
+          sw: def.cellW,
+          sh: def.cellH,
+          cellOx: 0,
+          cellOy: 0,
+          valid: true,
+        });
+      }
+    }
+  }
+
+  return {
+    def,
+    canvas,
+    cellW: def.cellW,
+    cellH: def.cellH,
+    isFallback: true,
+    bounds,
+  };
+}
+
+function loadImageWithRetry(src: string, retries: number): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const attempt = (remaining: number) => {
+      const img = new Image();
+      img.decoding = 'async';
+      img.onload = () => resolve(img);
+      img.onerror = () => {
+        if (remaining > 0) {
+          setTimeout(() => attempt(remaining - 1), 150 * (MAX_RETRIES - remaining + 1));
+        } else {
+          reject(new Error(`Failed to load sprite sheet: ${src}`));
+        }
+      };
+      img.src = src;
+    };
+    attempt(retries);
+  });
+}
+
+function processLoadedImage(def: Phase1AssetSheetDef, img: HTMLImageElement): ProcessedSheet {
+  const width = img.naturalWidth || def.cols * def.cellW;
+  const height = img.naturalHeight || def.rows * def.cellH;
+  const cellW = Math.floor(width / def.cols);
+  const cellH = Math.floor(height / def.rows);
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) {
+    return createFallbackSheet(def);
+  }
+
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(img, 0, 0);
+
+  const imgData = ctx.getImageData(0, 0, width, height);
+  applyChromaKey(imgData.data, def.chromaKey);
+  if (def.chromaKey !== 'alpha') {
+    ctx.putImageData(imgData, 0, 0);
+  }
+
+  const bounds: SpriteBounds[] = [];
+  const skipClusterFilter = def.chromaKey === 'alpha';
+  for (let r = 0; r < def.rows; r++) {
+    for (let c = 0; c < def.cols; c++) {
+      bounds.push(
+        computeCellBounds(
+          imgData.data,
+          width,
+          c * cellW,
+          r * cellH,
+          cellW,
+          cellH,
+          skipClusterFilter
+        )
+      );
+    }
+  }
+
+  return {
+    def,
+    canvas,
+    cellW,
+    cellH,
+    isFallback: false,
+    bounds,
+  };
+}
+
+class SpriteProcessorImpl {
+  private readonly sheets = new Map<string, ProcessedSheet>();
+  private readonly readyListeners = new Set<ReadyListener>();
+  private ready = false;
+  private loadingPromise: Promise<void> | null = null;
+  private loadedCount = 0;
+  private totalCount = ASSET_MANIFEST.length;
+
+  constructor() {
+    // Seed procedural fallback sheets immediately so rendering works from frame 1
+    for (const def of ASSET_MANIFEST) {
+      this.sheets.set(def.key, createFallbackSheet(def));
+    }
+  }
+
+  public startLoading(): Promise<void> {
+    if (this.loadingPromise) return this.loadingPromise;
+    this.loadingPromise = this.runQueue();
+    return this.loadingPromise;
+  }
+
+  private async runQueue(): Promise<void> {
+    const queue = [...ASSET_MANIFEST];
+    this.totalCount = queue.length;
+    this.loadedCount = 0;
+
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < queue.length) {
+        const index = cursor++;
+        const def = queue[index];
+        try {
+          const img = await loadImageWithRetry(def.src, MAX_RETRIES);
+          const processed = processLoadedImage(def, img);
+          this.sheets.set(def.key, processed);
+        } catch (err) {
+          console.warn('[SpriteProcessor]', err);
+          // Fallback already seeded in map
+        } finally {
+          this.loadedCount += 1;
+          PlatformBridge.setLoadingProgress(this.loadedCount / Math.max(1, this.totalCount));
+        }
+      }
+    };
+
+    const workers: Promise<void>[] = [];
+    const count = Math.min(CONCURRENCY, queue.length);
+    for (let i = 0; i < count; i++) {
+      workers.push(worker());
+    }
+
+    await Promise.all(workers);
+    this.ready = true;
+    for (const listener of this.readyListeners) {
+      listener();
+    }
+  }
+
+  public isReady(): boolean {
+    return this.ready;
+  }
+
+  public getLoadProgress(): number {
+    return this.totalCount > 0 ? this.loadedCount / this.totalCount : 1;
+  }
+
+  public onReady(listener: ReadyListener): () => void {
+    this.readyListeners.add(listener);
+    if (this.ready) {
+      listener();
+    }
+    return () => {
+      this.readyListeners.delete(listener);
+    };
+  }
+
+  public getSheet(key: string): ProcessedSheet | undefined {
+    return this.sheets.get(key);
+  }
+
+  public getBounds(key: string, col: number, row: number): SpriteBounds {
+    const sheet = this.sheets.get(key);
+    if (!sheet) {
+      return { sx: 0, sy: 0, sw: 1, sh: 1, cellOx: 0, cellOy: 0, valid: false };
+    }
+    const c = Math.max(0, Math.min(sheet.def.cols - 1, Math.floor(col)));
+    const r = Math.max(0, Math.min(sheet.def.rows - 1, Math.floor(row)));
+    return sheet.bounds[r * sheet.def.cols + c];
+  }
+
+  /**
+   * Draws a cluster-trimmed sprite cell scaled uniformly around an anchor point.
+   * alignX: 0 = left, 0.5 = center, 1 = right
+   * alignY: 0 = top, 0.5 = center, 1 = bottom
+   */
+  public drawTrimmedUniform(
+    ctx: CanvasRenderingContext2D,
+    key: string,
+    col: number,
+    row: number,
+    anchorX: number,
+    anchorY: number,
+    scale: number,
+    alignX = 0.5,
+    alignY = 1
+  ): { dw: number; dh: number; dx: number; dy: number } {
+    const sheet = this.sheets.get(key);
+    if (!sheet) return { dw: 0, dh: 0, dx: anchorX, dy: anchorY };
+
+    const b = this.getBounds(key, col, row);
+    if (!b.valid) return { dw: 0, dh: 0, dx: anchorX, dy: anchorY };
+
+    const dw = Math.max(1, Math.round(b.sw * scale));
+    const dh = Math.max(1, Math.round(b.sh * scale));
+    const dx = Math.round(anchorX - dw * alignX);
+    const dy = Math.round(anchorY - dh * alignY);
+
+    ctx.drawImage(sheet.canvas, b.sx, b.sy, b.sw, b.sh, dx, dy, dw, dh);
+    return { dw, dh, dx, dy };
+  }
+
+  /**
+   * Draws a full un-trimmed sprite cell to a destination rectangle.
+   */
+  public drawCell(
+    ctx: CanvasRenderingContext2D,
+    key: string,
+    col: number,
+    row: number,
+    dx: number,
+    dy: number,
+    dw: number,
+    dh: number
+  ): void {
+    const sheet = this.sheets.get(key);
+    if (!sheet) return;
+    const c = Math.max(0, Math.min(sheet.def.cols - 1, Math.floor(col)));
+    const r = Math.max(0, Math.min(sheet.def.rows - 1, Math.floor(row)));
+    ctx.drawImage(
+      sheet.canvas,
+      c * sheet.cellW,
+      r * sheet.cellH,
+      sheet.cellW,
+      sheet.cellH,
+      Math.round(dx),
+      Math.round(dy),
+      Math.round(dw),
+      Math.round(dh)
+    );
+  }
+}
+
+export const SpriteProcessor = new SpriteProcessorImpl();

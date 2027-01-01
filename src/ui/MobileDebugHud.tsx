@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import type { PaperDollOffsets } from '../engine/Renderer';
 import type { PlatformName } from '../platform/PlatformBridge';
 
 export interface DebugErrorEntry {
@@ -8,18 +9,31 @@ export interface DebugErrorEntry {
   time: string;
 }
 
+export type WarpTarget = 'WARP_HUB' | 'WARP_DOCK' | 'WARP_BOSS';
+
 export interface MobileDebugHudProps {
   fps: number;
   platformName: PlatformName;
   audioEnabled: boolean;
   showHitboxes: boolean;
   onToggleHitboxes: (next: boolean) => void;
-  onSpawnTestOrb?: () => void;
-  onClearTestOrbs?: () => void;
   onToggleAudioMute?: () => void;
-  spawnedCount?: number;
   version?: string;
+  paperDollOffsets?: PaperDollOffsets;
+  onChangePaperDollOffset?: (key: keyof PaperDollOffsets, delta: number) => void;
+  onResetPaperDollOffsets?: () => void;
+  onWarp?: (target: WarpTarget) => void;
+  heroPosText?: string;
+  lastTouchOverride?: string;
+  virtualSizeText?: string;
 }
+
+const OFFSET_CONTROLS: Array<{ key: keyof PaperDollOffsets; label: string }> = [
+  { key: 'hairYOffset', label: 'Hair Y' },
+  { key: 'armorYOffset', label: 'Armor Y' },
+  { key: 'capeYOffset', label: 'Cape Y' },
+  { key: 'swordYOffset', label: 'Sword Y' },
+];
 
 export const MobileDebugHud: React.FC<MobileDebugHudProps> = ({
   fps,
@@ -27,11 +41,15 @@ export const MobileDebugHud: React.FC<MobileDebugHudProps> = ({
   audioEnabled,
   showHitboxes,
   onToggleHitboxes,
-  onSpawnTestOrb,
-  onClearTestOrbs,
   onToggleAudioMute,
-  spawnedCount = 0,
-  version = 'v0.1.0-phase0',
+  version = 'v0.2.0-phase1',
+  paperDollOffsets,
+  onChangePaperDollOffset,
+  onResetPaperDollOffsets,
+  onWarp,
+  heroPosText,
+  lastTouchOverride,
+  virtualSizeText,
 }) => {
   const [open, setOpen] = useState(false);
   const [lastTouch, setLastTouch] = useState<string>('none');
@@ -89,8 +107,20 @@ export const MobileDebugHud: React.FC<MobileDebugHudProps> = ({
     });
   };
 
+  const buttonStyle: React.CSSProperties = {
+    padding: '3px 6px',
+    fontSize: '10px',
+    fontWeight: 700,
+    background: 'rgba(126, 227, 255, 0.16)',
+    color: '#d9f2ff',
+    border: '1px solid rgba(126, 227, 255, 0.4)',
+    borderRadius: '3px',
+    cursor: 'pointer',
+  };
+
   return (
     <div
+      data-debug-hud="true"
       style={{
         position: 'fixed',
         top: 'calc(8px + var(--safe-top))',
@@ -129,12 +159,12 @@ export const MobileDebugHud: React.FC<MobileDebugHudProps> = ({
         <div
           style={{
             pointerEvents: 'auto',
-            width: 'min(268px, calc(100vw - 24px))',
+            width: 'min(278px, calc(100vw - 24px))',
             maxHeight: 'calc(100vh - 64px)',
             overflowY: 'auto',
             padding: '10px',
             borderRadius: '6px',
-            background: 'rgba(7, 18, 32, 0.86)',
+            background: 'rgba(7, 18, 32, 0.88)',
             border: '1px solid rgba(126, 227, 255, 0.35)',
             backdropFilter: 'blur(6px)',
             fontSize: '11px',
@@ -153,6 +183,18 @@ export const MobileDebugHud: React.FC<MobileDebugHudProps> = ({
             </strong>
             <span style={{ color: '#7bb0cc' }}>Platform</span>
             <span>{platformName}</span>
+            {virtualSizeText && (
+              <>
+                <span style={{ color: '#7bb0cc' }}>Canvas</span>
+                <span>{virtualSizeText}</span>
+              </>
+            )}
+            {heroPosText && (
+              <>
+                <span style={{ color: '#7bb0cc' }}>Hero</span>
+                <span>{heroPosText}</span>
+              </>
+            )}
             <span style={{ color: '#7bb0cc' }}>Audio</span>
             <span>
               {audioEnabled ? 'ON' : 'MUTED'}
@@ -176,7 +218,7 @@ export const MobileDebugHud: React.FC<MobileDebugHudProps> = ({
               )}
             </span>
             <span style={{ color: '#7bb0cc' }}>Last Touch</span>
-            <span style={{ wordBreak: 'break-word' }}>{lastTouch}</span>
+            <span style={{ wordBreak: 'break-word' }}>{lastTouchOverride || lastTouch}</span>
           </div>
 
           <label
@@ -199,6 +241,69 @@ export const MobileDebugHud: React.FC<MobileDebugHudProps> = ({
               style={{ accentColor: '#7ee3ff' }}
             />
           </label>
+
+          {paperDollOffsets && onChangePaperDollOffset && (
+            <div
+              style={{
+                borderTop: '1px solid rgba(126, 227, 255, 0.2)',
+                paddingTop: '6px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '4px',
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', color: '#7bb0cc' }}>
+                <span>Paper-Doll Y Nudgers</span>
+                {onResetPaperDollOffsets && (
+                  <button
+                    type="button"
+                    onClick={onResetPaperDollOffsets}
+                    style={{
+                      fontSize: '10px',
+                      background: 'transparent',
+                      color: '#7ee3ff',
+                      border: 'none',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Reset
+                  </button>
+                )}
+              </div>
+              {OFFSET_CONTROLS.map((ctrl) => (
+                <div
+                  key={ctrl.key}
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: '1fr auto auto auto',
+                    alignItems: 'center',
+                    gap: '4px',
+                  }}
+                >
+                  <span>{ctrl.label}</span>
+                  <button
+                    type="button"
+                    style={buttonStyle}
+                    onClick={() => onChangePaperDollOffset(ctrl.key, -1)}
+                  >
+                    -
+                  </button>
+                  <span style={{ minWidth: '28px', textAlign: 'center', color: '#ffe066' }}>
+                    {paperDollOffsets[ctrl.key] > 0
+                      ? `+${paperDollOffsets[ctrl.key]}`
+                      : paperDollOffsets[ctrl.key]}
+                  </span>
+                  <button
+                    type="button"
+                    style={buttonStyle}
+                    onClick={() => onChangePaperDollOffset(ctrl.key, 1)}
+                  >
+                    +
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
 
           <div
             style={{
@@ -271,7 +376,7 @@ export const MobileDebugHud: React.FC<MobileDebugHudProps> = ({
                   : '1px solid rgba(126, 227, 255, 0.25)',
                 cursor: 'pointer',
               }}
-              title="Tap 5 times to unlock Sandbox Dev Spawner"
+              title="Tap 5 times to unlock Sandbox Dev Warps"
             >
               {version}
               {!devUnlocked && versionTaps > 0 ? ` (${5 - versionTaps})` : ''}
@@ -294,57 +399,29 @@ export const MobileDebugHud: React.FC<MobileDebugHudProps> = ({
               }}
             >
               <div style={{ fontWeight: 700, color: '#6ef2a5', letterSpacing: '0.04em' }}>
-                SANDBOX DEV SPAWNER
+                SANDBOX DEV WARPS
               </div>
-              <div style={{ fontSize: '10px', color: '#b9f7d4' }}>
-                Active test orbs: {spawnedCount}
-              </div>
-              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap' }}>
                 <button
                   type="button"
-                  onClick={onSpawnTestOrb}
-                  style={{
-                    padding: '4px 7px',
-                    fontSize: '10px',
-                    fontWeight: 700,
-                    background: '#2ec4b6',
-                    color: '#06201e',
-                    border: 'none',
-                    borderRadius: '3px',
-                    cursor: 'pointer',
-                  }}
+                  onClick={() => onWarp?.('WARP_HUB')}
+                  style={{ ...buttonStyle, background: '#2ec4b6', color: '#06201e', border: 'none' }}
                 >
-                  + Spawn Orb
+                  WARP_HUB
                 </button>
                 <button
                   type="button"
-                  onClick={onClearTestOrbs}
-                  style={{
-                    padding: '4px 7px',
-                    fontSize: '10px',
-                    background: 'rgba(255, 255, 255, 0.12)',
-                    color: '#d9f2ff',
-                    border: '1px solid rgba(255, 255, 255, 0.25)',
-                    borderRadius: '3px',
-                    cursor: 'pointer',
-                  }}
+                  onClick={() => onWarp?.('WARP_DOCK')}
+                  style={{ ...buttonStyle, background: '#7ee3ff', color: '#071422', border: 'none' }}
                 >
-                  Clear Orbs
+                  WARP_DOCK
                 </button>
                 <button
                   type="button"
-                  onClick={() => onToggleHitboxes(!showHitboxes)}
-                  style={{
-                    padding: '4px 7px',
-                    fontSize: '10px',
-                    background: 'rgba(126, 227, 255, 0.18)',
-                    color: '#d9f2ff',
-                    border: '1px solid rgba(126, 227, 255, 0.4)',
-                    borderRadius: '3px',
-                    cursor: 'pointer',
-                  }}
+                  onClick={() => onWarp?.('WARP_BOSS')}
+                  style={{ ...buttonStyle, background: '#ff6b8a', color: '#24050c', border: 'none' }}
                 >
-                  Hitboxes: {showHitboxes ? 'ON' : 'OFF'}
+                  WARP_BOSS
                 </button>
               </div>
             </div>
