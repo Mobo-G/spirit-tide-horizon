@@ -145,12 +145,15 @@ export class Renderer {
     // 1. Infinite seamless deep ocean + 1:1 pre-baked continuous SDF island + glints/foam
     world.renderGroundAndOcean(ctx, this.camX, this.camY, viewW, viewH, timeSec);
 
+    // 2. Layer A — Ground Illumination Pools (drawn BEFORE actors & props over cobblestones)
+    this.drawGroundLightPools(ctx, world, camLeft, camTop, viewW, viewH, timeSec);
+
     const heroWorldX = hero.prevX + (hero.x - hero.prevX) * alpha;
     const heroWorldY = hero.prevY + (hero.y - hero.prevY) * alpha;
     const heroScreenX = Math.round(heroWorldX - camLeft);
     const heroScreenY = Math.round(heroWorldY * Y_SCALE - camTop);
 
-    // 2. Collect Y-sorted ground shadows, foliage, props, and hero
+    // 3. Collect Y-sorted ground shadows, foliage, props, and hero
     const drawList: DrawableItem[] = [];
     const visibleTrees: WorldProp[] = [];
 
@@ -208,13 +211,13 @@ export class Renderer {
       drawList[i].draw();
     }
 
-    // 3. Ambient 2x2 sunlit green/gold pixel leaves gently drifting down-right from oak canopies
+    // 4. Ambient 2x2 sunlit green/gold pixel leaves gently drifting down-right from oak canopies
     this.updateAndDrawDriftingLeaves(ctx, visibleTrees, camLeft, camTop, viewW, viewH, timeSec);
 
-    // 4. Campfire embers + warm amber/gold halos + pulsing cyan Seal Obelisk aura
+    // 5. Layer B — Crisp bulb halos, orbiting lantern fireflies & rising campfire embers
     this.drawPropLightingAndParticles(ctx, world, camLeft, camTop, viewW, viewH, timeSec);
 
-    // 5. Optional Geometry Hitbox Overlay
+    // 6. Optional Geometry Hitbox Overlay
     if (showHitboxes) {
       this.drawDebugOverlay(ctx, world, heroWorldX, heroWorldY, hero.radius, camLeft, camTop);
     }
@@ -430,6 +433,15 @@ export class Renderer {
     }
   }
 
+  private getPropFrameCol(prop: WorldProp, timeSec: number): number {
+    if (!prop.animated) return prop.col;
+    if (prop.animCols && prop.animCols.length > 0) {
+      const idx = Math.floor(timeSec * prop.animFps + prop.phase) % prop.animCols.length;
+      return prop.animCols[idx];
+    }
+    return Math.floor(timeSec * prop.animFps + prop.phase) % 4;
+  }
+
   private drawProp(
     ctx: CanvasRenderingContext2D,
     prop: WorldProp,
@@ -438,28 +450,42 @@ export class Renderer {
     timeSec: number,
     alpha: number
   ): void {
-    let col = prop.col;
-    if (prop.animated) {
-      if (prop.animCols && prop.animCols.length > 0) {
-        const idx = Math.floor(timeSec * prop.animFps + prop.phase) % prop.animCols.length;
-        col = prop.animCols[idx];
-      } else {
-        col = Math.floor(timeSec * prop.animFps + prop.phase) % 4;
-      }
-    }
-
+    const col = this.getPropFrameCol(prop, timeSec);
     const bounds = SpriteProcessor.getBounds(prop.sheetKey, col, prop.row);
     const scale = prop.drawWidth
       ? prop.drawWidth / Math.max(1, bounds.sw)
       : prop.drawHeight / Math.max(1, bounds.sh);
+    const flipX = Boolean(prop.flipX);
 
     if (alpha < 0.999) {
       ctx.save();
       ctx.globalAlpha = alpha;
-      SpriteProcessor.drawTrimmedUniform(ctx, prop.sheetKey, col, prop.row, sx, sy, scale, 0.5, 1);
+      SpriteProcessor.drawTrimmedUniform(
+        ctx,
+        prop.sheetKey,
+        col,
+        prop.row,
+        sx,
+        sy,
+        scale,
+        0.5,
+        1,
+        flipX
+      );
       ctx.restore();
     } else {
-      SpriteProcessor.drawTrimmedUniform(ctx, prop.sheetKey, col, prop.row, sx, sy, scale, 0.5, 1);
+      SpriteProcessor.drawTrimmedUniform(
+        ctx,
+        prop.sheetKey,
+        col,
+        prop.row,
+        sx,
+        sy,
+        scale,
+        0.5,
+        1,
+        flipX
+      );
     }
   }
 
@@ -588,6 +614,78 @@ export class Renderer {
     }
   }
 
+  private computeCandleFlicker(timeSec: number, phase: number): number {
+    return (
+      0.5 +
+      0.3 * Math.sin(timeSec * 7.3 + phase) +
+      0.2 * Math.sin(timeSec * 13.7 + phase * 2.1)
+    );
+  }
+
+  /**
+   * Layer A — Ground Illumination Pool (drawn BEFORE actors & props, right over cobblestones).
+   */
+  private drawGroundLightPools(
+    ctx: CanvasRenderingContext2D,
+    world: SdfWorld,
+    camLeft: number,
+    camTop: number,
+    viewW: number,
+    viewH: number,
+    timeSec: number
+  ): void {
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+
+    for (let i = 0; i < world.props.length; i++) {
+      const prop = world.props[i];
+      if (prop.kind !== 'campfire' && prop.kind !== 'lantern' && prop.kind !== 'obelisk') {
+        continue;
+      }
+
+      const sx = Math.round(prop.x - camLeft);
+      const sy = Math.round(prop.y * Y_SCALE - camTop);
+      if (sx < -96 || sx > viewW + 96 || sy < -96 || sy > viewH + 96) continue;
+
+      if (prop.kind === 'campfire') {
+        const flicker = this.computeCandleFlicker(timeSec, prop.phase);
+        const r = 62 + flicker * 8;
+        const alpha = 0.24 + flicker * 0.1;
+        const grad = ctx.createRadialGradient(sx, sy, 4, sx, sy, r);
+        grad.addColorStop(0, `rgba(255, 190, 85, ${alpha.toFixed(3)})`);
+        grad.addColorStop(0.52, `rgba(255, 123, 41, ${(alpha * 0.5).toFixed(3)})`);
+        grad.addColorStop(1, 'rgba(255, 123, 41, 0)');
+        ctx.fillStyle = grad;
+        ctx.fillRect(Math.round(sx - r), Math.round(sy - r), Math.round(r * 2), Math.round(r * 2));
+      } else if (prop.kind === 'lantern') {
+        const flicker = this.computeCandleFlicker(timeSec, prop.phase);
+        const lx = Math.round(sx + (prop.flipX ? -1 : 1) * 10);
+        const ly = Math.round(sy + 2);
+        const r = 28 + flicker * 4;
+        const alpha = 0.15 + flicker * 0.07;
+        const grad = ctx.createRadialGradient(lx, ly, 2, lx, ly, r);
+        grad.addColorStop(0, `rgba(255, 190, 85, ${alpha.toFixed(3)})`);
+        grad.addColorStop(0.55, `rgba(255, 123, 41, ${(alpha * 0.45).toFixed(3)})`);
+        grad.addColorStop(1, 'rgba(255, 123, 41, 0)');
+        ctx.fillStyle = grad;
+        ctx.fillRect(Math.round(lx - r), Math.round(ly - r), Math.round(r * 2), Math.round(r * 2));
+      } else if (prop.kind === 'obelisk') {
+        const r = 44 + Math.sin(timeSec * 2.4) * 5;
+        const grad = ctx.createRadialGradient(sx, sy, 4, sx, sy, r);
+        grad.addColorStop(0, 'rgba(78, 232, 255, 0.18)');
+        grad.addColorStop(0.6, 'rgba(78, 232, 255, 0.08)');
+        grad.addColorStop(1, 'rgba(78, 232, 255, 0)');
+        ctx.fillStyle = grad;
+        ctx.fillRect(Math.round(sx - r), Math.round(sy - r), Math.round(r * 2), Math.round(r * 2));
+      }
+    }
+
+    ctx.restore();
+  }
+
+  /**
+   * Layer B — Crisp Bulb Halo & Ambient Sparks (drawn AFTER props & actors).
+   */
   private drawPropLightingAndParticles(
     ctx: CanvasRenderingContext2D,
     world: SdfWorld,
@@ -597,9 +695,11 @@ export class Renderer {
     viewH: number,
     timeSec: number
   ): void {
+    const bulbSwingDx = [0, 1.5, 3, 2] as const;
+
     for (let i = 0; i < world.props.length; i++) {
       const prop = world.props[i];
-      if (prop.kind !== 'campfire' && prop.kind !== 'lantern' && prop.kind !== 'obelisk') {
+      if (prop.kind !== 'campfire' && prop.kind !== 'lantern') {
         continue;
       }
 
@@ -608,61 +708,57 @@ export class Renderer {
       if (sx < -80 || sx > viewW + 80 || baseSy < -96 || baseSy > viewH + 80) continue;
 
       if (prop.kind === 'campfire') {
-        // Warm flickering radial amber glow (radius 56 vpx, alpha 0.24)
-        const sy = baseSy - 10;
-        const flicker = 0.92 + Math.sin(timeSec * 9.5) * 0.05 + Math.sin(timeSec * 16.3) * 0.03;
-        const r = 56 * flicker;
-        const grad = ctx.createRadialGradient(sx, sy, 4, sx, sy, r);
-        grad.addColorStop(0, 'rgba(255, 196, 86, 0.24)');
-        grad.addColorStop(0.55, 'rgba(255, 132, 36, 0.12)');
-        grad.addColorStop(1, 'rgba(255, 110, 20, 0)');
-        ctx.save();
-        ctx.globalCompositeOperation = 'lighter';
-        ctx.fillStyle = grad;
-        ctx.fillRect(Math.round(sx - r), Math.round(sy - r), Math.round(r * 2), Math.round(r * 2));
-        ctx.restore();
-
-        // 8 rising 2px orange/gold pixel ember particles
+        // 8 rising 1x1 / 2x2 orange-gold embers drifting up from the campfire flames
+        const flameY = baseSy - 10;
         for (let e = 0; e < 8; e++) {
-          const cycle = (timeSec * (0.65 + (e % 3) * 0.18) + e * 0.137) % 1;
+          const cycle = (timeSec * (0.62 + (e % 3) * 0.19) + e * 0.137) % 1;
           const ex = Math.round(
-            sx + Math.sin(timeSec * 3.2 + e * 2.1) * (4 + cycle * 6) + (e - 3.5) * 1.4
+            sx + Math.sin(timeSec * 3.1 + e * 2.1) * (4 + cycle * 6) + (e - 3.5) * 1.4
           );
-          const ey = Math.round(sy - 4 - cycle * 34);
+          const ey = Math.round(flameY - 4 - cycle * 34);
           const alpha = (1 - cycle) * 0.95;
+          const size = e % 3 === 0 ? 1 : 2;
           ctx.fillStyle =
             e % 2 === 0
               ? `rgba(255, 218, 92, ${alpha.toFixed(2)})`
               : `rgba(255, 126, 42, ${alpha.toFixed(2)})`;
-          ctx.fillRect(ex, ey, 2, 2);
+          ctx.fillRect(ex, ey, size, size);
         }
       } else if (prop.kind === 'lantern') {
-        // Soft golden hanging lantern glow halo (radius 28 vpx, alpha 0.22)
-        const sy = baseSy - 28;
-        const flicker = 0.94 + Math.sin(timeSec * 6.5 + prop.phase) * 0.06;
-        const r = 28 * flicker;
-        const grad = ctx.createRadialGradient(sx, sy, 2, sx, sy, r);
-        grad.addColorStop(0, 'rgba(255, 224, 128, 0.22)');
-        grad.addColorStop(0.6, 'rgba(255, 178, 72, 0.09)');
-        grad.addColorStop(1, 'rgba(255, 150, 40, 0)');
+        const col = this.getPropFrameCol(prop, timeSec);
+        const dir = prop.flipX ? -1 : 1;
+        const swingOffset = bulbSwingDx[col] ?? 0;
+        const bulbX = sx + dir * (10 + swingOffset);
+        const bulbY = baseSy - 26;
+        const flicker = this.computeCandleFlicker(timeSec, prop.phase);
+        const r = 11;
+        const alpha = 0.14 + flicker * 0.08;
+
         ctx.save();
         ctx.globalCompositeOperation = 'lighter';
+        const grad = ctx.createRadialGradient(bulbX, bulbY, 1, bulbX, bulbY, r);
+        grad.addColorStop(0, `rgba(255, 224, 128, ${alpha.toFixed(3)})`);
+        grad.addColorStop(0.55, `rgba(255, 152, 56, ${(alpha * 0.45).toFixed(3)})`);
+        grad.addColorStop(1, 'rgba(255, 123, 41, 0)');
         ctx.fillStyle = grad;
-        ctx.fillRect(Math.round(sx - r), Math.round(sy - r), Math.round(r * 2), Math.round(r * 2));
+        ctx.fillRect(
+          Math.round(bulbX - r),
+          Math.round(bulbY - r),
+          Math.round(r * 2),
+          Math.round(r * 2)
+        );
         ctx.restore();
-      } else if (prop.kind === 'obelisk') {
-        // Subtle pulsing cyan aura around the Seal Obelisk
-        const sy = baseSy - 32;
-        const pulse = 0.5 + 0.5 * Math.sin(timeSec * 2.4);
-        const r = 34 + pulse * 10;
-        const grad = ctx.createRadialGradient(sx, sy, 4, sx, sy, r);
-        grad.addColorStop(0, `rgba(92, 232, 255, ${(0.18 + pulse * 0.14).toFixed(2)})`);
-        grad.addColorStop(1, 'rgba(40, 180, 220, 0)');
-        ctx.save();
-        ctx.globalCompositeOperation = 'lighter';
-        ctx.fillStyle = grad;
-        ctx.fillRect(Math.round(sx - r), Math.round(sy - r), Math.round(r * 2), Math.round(r * 2));
-        ctx.restore();
+
+        // 2 tiny 1x1 warm golden firefly specks gently orbiting each lantern bulb
+        for (let f = 0; f < 2; f++) {
+          const orbitAngle = timeSec * (1.8 + f * 0.7) + prop.phase + f * Math.PI;
+          const orbitR = 7 + f * 2.5;
+          const fx = Math.round(bulbX + Math.cos(orbitAngle) * orbitR);
+          const fy = Math.round(bulbY + Math.sin(orbitAngle * 1.3) * (orbitR * 0.65));
+          const fAlpha = 0.45 + 0.45 * Math.sin(timeSec * 5.2 + prop.phase + f * 2.4);
+          ctx.fillStyle = `rgba(255, 228, 122, ${fAlpha.toFixed(2)})`;
+          ctx.fillRect(fx, fy, 1, 1);
+        }
       }
     }
   }

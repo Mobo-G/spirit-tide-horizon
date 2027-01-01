@@ -42,6 +42,8 @@ export interface WorldProp {
   phase: number;
   /** Optional sway speed multiplier (0.9..1.15 for oak trees) */
   speedMult?: number;
+  /** Mirror horizontally around grounded anchor (east plaza lanterns face inward) */
+  flipX?: boolean;
   /** Target drawn height in virtual px */
   drawHeight: number;
   /** Optional target drawn width in virtual px (overrides drawHeight aspect when set) */
@@ -394,26 +396,33 @@ export class SdfWorld {
     this.solidProps.push(campfire);
 
     // 2. 4 Paper Lantern Posts evenly around the circular cobblestone plaza (48 vpx tall, solid r = 6)
+    // East-side posts use flipX = true so all 4 lamps hang inward toward the campfire.
     const lanternAngles = [
-      Math.PI * 0.25,
-      Math.PI * 0.75,
-      Math.PI * 1.25,
-      Math.PI * 1.75,
+      Math.PI * 0.25, // SE (east -> flipX: true)
+      Math.PI * 0.75, // SW (west -> flipX: false)
+      Math.PI * 1.25, // NW (west -> flipX: false)
+      Math.PI * 1.75, // NE (east -> flipX: true)
     ];
+    const lanternPhases = [0.0, 1.7, 3.3, 4.8];
+    const lanternPendulum = [0, 1, 2, 3, 2, 1];
     lanternAngles.forEach((angle, idx) => {
       const r = HUB_CENTER.plazaRadius - 14;
+      const x = Math.round(HUB_CENTER.x + Math.cos(angle) * r);
+      const y = Math.round(HUB_CENTER.y + Math.sin(angle) * r);
       const lantern: WorldProp = {
         id: `lantern_plaza_${idx}`,
         kind: 'lantern',
-        x: Math.round(HUB_CENTER.x + Math.cos(angle) * r),
-        y: Math.round(HUB_CENTER.y + Math.sin(angle) * r),
+        x,
+        y,
         radius: 6,
         sheetKey: 'props_campfire_lights',
         row: 1,
         col: 0,
         animated: true,
-        animFps: 5,
-        phase: idx * 1.35,
+        animFps: 4.5,
+        animCols: lanternPendulum,
+        phase: lanternPhases[idx],
+        flipX: x > HUB_CENTER.x,
         drawHeight: 48,
       };
       this.props.push(lantern);

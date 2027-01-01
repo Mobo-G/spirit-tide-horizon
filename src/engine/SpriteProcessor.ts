@@ -18,6 +18,8 @@ export interface SpriteBounds {
   cellOx: number;
   /** Cell-relative offset Y from cell top */
   cellOy: number;
+  /** Trimmed-relative X center of grounded pixels in the bottom 20% of sprite height */
+  footCenterX: number;
   /** True when the cell contained at least one valid cluster pixel */
   valid: boolean;
 }
@@ -38,20 +40,31 @@ const CONCURRENCY = 6;
 const MAX_RETRIES = 2;
 const MIN_CLUSTER_PIXELS = 24;
 
-function applyChromaKey(data: Uint8ClampedArray, mode: ChromaKeyMode): void {
+function applyChromaKey(
+  data: Uint8ClampedArray,
+  mode: ChromaKeyMode,
+  sheetKey?: string
+): void {
   if (mode === 'alpha') return;
 
   if (mode === '#00FF00') {
+    const tightDespill = sheetKey === 'props_campfire_lights';
+    const hardG = tightDespill ? 130 : 135;
+    const hardDom = tightDespill ? 40 : 52;
+    const softG = tightDespill ? 100 : 105;
+    const softDom = tightDespill ? 15 : 22;
+    const softRange = hardDom - softDom;
+
     for (let i = 0; i < data.length; i += 4) {
       const r = data[i];
       const g = data[i + 1];
       const b = data[i + 2];
       const maxRB = r > b ? r : b;
       const dom = g - maxRB;
-      if (g > 135 && dom > 52) {
+      if (g > hardG && dom > hardDom) {
         data[i + 3] = 0;
-      } else if (g > 105 && dom > 22) {
-        const alpha = Math.round(255 * (1 - (dom - 22) / 30));
+      } else if (g > softG && dom > softDom) {
+        const alpha = Math.round(255 * (1 - (dom - softDom) / softRange));
         data[i + 3] = alpha < 0 ? 0 : alpha > 255 ? 255 : alpha;
         data[i + 1] = maxRB;
       }
@@ -100,6 +113,7 @@ function computeCellBounds(
       sh: cellH,
       cellOx: 0,
       cellOy: 0,
+      footCenterX: cellW * 0.5,
       valid: true,
     };
   }
@@ -194,13 +208,16 @@ function computeCellBounds(
 
   if (maxX < 0) {
     if (rawMaxX >= 0) {
+      const sw = rawMaxX - rawMinX + 1;
+      const sh = rawMaxY - rawMinY + 1;
       return {
         sx: cellX + rawMinX,
         sy: cellY + rawMinY,
-        sw: rawMaxX - rawMinX + 1,
-        sh: rawMaxY - rawMinY + 1,
+        sw,
+        sh,
         cellOx: rawMinX,
         cellOy: rawMinY,
+        footCenterX: sw * 0.5,
         valid: true,
       };
     }
@@ -211,17 +228,39 @@ function computeCellBounds(
       sh: 1,
       cellOx: 0,
       cellOy: 0,
+      footCenterX: 0.5,
       valid: false,
     };
   }
 
+  const sw = maxX - minX + 1;
+  const sh = maxY - minY + 1;
+
+  // Compute footCenterX using ONLY opaque pixels (alpha >= 128) in the bottom 20% of sprite height
+  const footStartY = maxY - Math.floor(sh * 0.2);
+  let footMinX = maxX;
+  let footMaxX = minX;
+  let foundFoot = false;
+  for (let ly = footStartY; ly <= maxY; ly++) {
+    const sy = cellY + ly;
+    for (let lx = minX; lx <= maxX; lx++) {
+      if (data[(sy * sheetWidth + (cellX + lx)) * 4 + 3] >= 128) {
+        if (lx < footMinX) footMinX = lx;
+        if (lx > footMaxX) footMaxX = lx;
+        foundFoot = true;
+      }
+    }
+  }
+  const footCenterX = foundFoot ? (footMinX + footMaxX + 1) * 0.5 - minX : sw * 0.5;
+
   return {
     sx: cellX + minX,
     sy: cellY + minY,
-    sw: maxX - minX + 1,
-    sh: maxY - minY + 1,
+    sw,
+    sh,
     cellOx: minX,
     cellOy: minY,
+    footCenterX,
     valid: true,
   };
 }
@@ -267,6 +306,7 @@ function createFallbackSheet(def: Phase1AssetSheetDef): ProcessedSheet {
           sh: def.cellH,
           cellOx: 0,
           cellOy: 0,
+          footCenterX: def.cellW * 0.5,
           valid: true,
         });
       }
@@ -320,7 +360,7 @@ function processLoadedImage(def: Phase1AssetSheetDef, img: HTMLImageElement): Pr
   ctx.drawImage(img, 0, 0);
 
   const imgData = ctx.getImageData(0, 0, width, height);
-  applyChromaKey(imgData.data, def.chromaKey);
+  applyChromaKey(imgData.data, def.chromaKey, def.key);
   if (def.chromaKey !== 'alpha') {
     ctx.putImageData(imgData, 0, 0);
   }
@@ -443,7 +483,16 @@ class SpriteProcessorImpl {
   public getBounds(key: string, col: number, row: number): SpriteBounds {
     const sheet = this.sheets.get(key);
     if (!sheet) {
-      return { sx: 0, sy: 0, sw: 1, sh: 1, cellOx: 0, cellOy: 0, valid: false };
+      return {
+        sx: 0,
+        sy: 0,
+        sw: 1,
+        sh: 1,
+        cellOx: 0,
+        cellOy: 0,
+        footCenterX: 0.5,
+        valid: false,
+      };
     }
     const c = Math.max(0, Math.min(sheet.def.cols - 1, Math.floor(col)));
     const r = Math.max(0, Math.min(sheet.def.rows - 1, Math.floor(row)));
@@ -454,6 +503,8 @@ class SpriteProcessorImpl {
    * Draws a cluster-trimmed sprite cell scaled uniformly around an anchor point.
    * alignX: 0 = left, 0.5 = center, 1 = right
    * alignY: 0 = top, 0.5 = center, 1 = bottom
+   * When sheet.def.alignMode === 'foot-bottom' and alignX === 0.5 && alignY === 1,
+   * aligns the sprite's grounded footCenterX directly onto anchorX so poles/trunks never slide.
    */
   public drawTrimmedUniform(
     ctx: CanvasRenderingContext2D,
@@ -464,7 +515,8 @@ class SpriteProcessorImpl {
     anchorY: number,
     scale: number,
     alignX = 0.5,
-    alignY = 1
+    alignY = 1,
+    flipX = false
   ): { dw: number; dh: number; dx: number; dy: number } {
     const sheet = this.sheets.get(key);
     if (!sheet) return { dw: 0, dh: 0, dx: anchorX, dy: anchorY };
@@ -474,10 +526,22 @@ class SpriteProcessorImpl {
 
     const dw = Math.max(1, Math.round(b.sw * scale));
     const dh = Math.max(1, Math.round(b.sh * scale));
-    const dx = Math.round(anchorX - dw * alignX);
+    const useFootCenter =
+      sheet.def.alignMode === 'foot-bottom' && alignX === 0.5 && alignY === 1;
+    const pivotOffsetX = useFootCenter ? b.footCenterX * scale : dw * alignX;
+    const dx = Math.round(anchorX - pivotOffsetX);
     const dy = Math.round(anchorY - dh * alignY);
 
-    ctx.drawImage(sheet.canvas, b.sx, b.sy, b.sw, b.sh, dx, dy, dw, dh);
+    if (flipX) {
+      ctx.save();
+      ctx.translate(Math.round(anchorX), dy);
+      ctx.scale(-1, 1);
+      ctx.drawImage(sheet.canvas, b.sx, b.sy, b.sw, b.sh, -Math.round(pivotOffsetX), 0, dw, dh);
+      ctx.restore();
+    } else {
+      ctx.drawImage(sheet.canvas, b.sx, b.sy, b.sw, b.sh, dx, dy, dw, dh);
+    }
+
     return { dw, dh, dx, dy };
   }
 
